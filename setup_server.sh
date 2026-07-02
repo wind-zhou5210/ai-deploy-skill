@@ -57,16 +57,16 @@ show_help() {
     echo "用法: $0 [选项]"
     echo ""
     echo "选项:"
-    echo "  --pubkey "KEY"        直接传入 SSH 公钥内容"
-    echo "  --pubkey-file FILE    从文件读取 SSH 公钥"
+    echo "  --pubkey "KEY"        覆盖内置公钥（默认使用脚本内置公钥）"
+    echo "  --pubkey-file FILE    从文件读取公钥（覆盖内置公钥）"
     echo "  --keep-users USERS    保留现有 SSH 用户（逗号分隔，如 devsu,root）"
     echo "  -h, --help             显示此帮助信息"
     echo ""
     echo "示例:"
-    echo "  $0 --pubkey "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...""
+    echo "  $0                          # 直接执行，使用内置公钥（推荐）"
+    echo "  $0 --keep-users devsu       # 保留 devsu 用户"
+    echo "  $0 --pubkey "ssh-ed25519 AAAA..."  # 覆盖内置公钥"
     echo "  $0 --pubkey-file /path/to/id_ed25519.pub"
-    echo "  $0 --pubkey "..." --keep-users devsu"
-    echo "  $0                     # 交互式输入公钥"
 }
 
 # 错误陷阱
@@ -75,6 +75,10 @@ trap 'error_msg "脚本在第 ${LINENO} 行执行失败"; exit 1' ERR
 # ----------------------------------------------------------
 # 参数解析
 # ----------------------------------------------------------
+# 公钥已内嵌（V4.2 新增），无需通过参数传递
+# 如需覆盖，仍可使用 --pubkey 或 --pubkey-file 参数
+DEFAULT_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMXX5RcuITVo+JSKy+eNxn4QtkQtkBlFQjrRcq/Zooi thfund\\wb_zhouzheng@wbbjzhouzD7040w1"
+
 PUBKEY=""
 PUBKEY_FILE=""
 KEEP_USERS=""
@@ -105,7 +109,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# 从文件读取公钥
+# 从文件读取公钥（优先级最高）
 if [[ -n "$PUBKEY_FILE" ]]; then
     if [[ -f "$PUBKEY_FILE" ]]; then
         PUBKEY=$(cat "$PUBKEY_FILE")
@@ -116,16 +120,10 @@ if [[ -n "$PUBKEY_FILE" ]]; then
     fi
 fi
 
-# 如果未提供公钥，交互式提示
+# 如果未通过参数提供公钥，使用内置公钥
 if [[ -z "$PUBKEY" ]]; then
-    if [[ -t 0 ]]; then
-        echo -n "请输入 SSH 公钥（一行，按回车确认）: "
-        read -r PUBKEY || true
-    fi
-    if [[ -z "$PUBKEY" ]]; then
-        warn "未提供 SSH 公钥，将跳过 SSH 密钥配置步骤"
-        warn "可稍后重新运行: $0 --pubkey \"YOUR_PUBLIC_KEY\""
-    fi
+    PUBKEY="$DEFAULT_PUBKEY"
+    info "使用脚本内置的 SSH 公钥"
 fi
 
 # ----------------------------------------------------------
