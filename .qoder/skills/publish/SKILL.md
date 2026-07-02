@@ -3,13 +3,13 @@ name: publish
 description: Deploy vibecoding applications to a remote server via SSH and Docker. Analyzes project type, fixes deployment issues (including path prefix injection for Nginx routing), generates Dockerfile, builds and runs container behind Nginx gateway, and returns access URL. Use when the user says "部署"、"发布"、"deploy"、"publish" or uses /publish command. Also use when managing deployed apps (stop, restart, logs, list, remove).
 ---
 
-# Publish - AI 驱动的智能部署技能（V4.0）
+# Publish - AI 驱动的智能部署技能（V4.1）
 
 ## 概述
 
 当用户通过 vibecoding 完成应用开发后，使用本技能将应用一键部署到远程服务器的 Docker 容器中。技能处理从项目分析到容器启动的全流程，用户无需任何运维知识。
 
-**V4.0 核心变更**：所有应用通过 Nginx 网关统一入口（8080 端口）按路径前缀 `/app/{app-id}/` 转发，容器端口仅绑定 `127.0.0.1`，解决公司网络代理拦截非标准端口的问题。
+**V4.1 核心变更**：所有应用通过 Nginx 网关统一入口（8080 端口）按路径前缀 `/app/{app-id}/` 转发。使用自定义 Docker 网络 `publish-net`，容器间通过容器名 DNS 解析通信，无需端口映射。Nginx 配置写入采用 SCP + tee 方式，避免破坏 bind mount inode。
 
 **触发方式**：用户输入 `/publish` 或说"帮我部署"、"发布应用"、"部署到服务器"等。
 
@@ -22,7 +22,13 @@ description: Deploy vibecoding applications to a remote server via SSH and Docke
   2. `config/deploy_key` → `~/.ssh/publish_deploy_key`，执行 `chmod 600`
   3. `config/known_hosts` → `~/.publish/known_hosts`
   4. 测试 SSH 连接：`ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts deploy@{host} "docker --version"`
-  5. 成功则继续部署，失败则提示"服务器连接失败，请联系平台管理员"
+  5. **初始化 Docker 网络**（V4.1 新增）：创建自定义网络并确保网关已加入：
+     ```bash
+     ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts deploy@{host} \
+       "docker network create publish-net 2>/dev/null || true && \
+        docker network connect publish-net publish-gateway 2>/dev/null || true"
+     ```
+  6. 成功则继续部署，失败则提示"服务器连接失败，请联系平台管理员"
 - **已存在**：跳过初始化，直接部署
 
 ## 部署流程
@@ -74,29 +80,57 @@ AI 检测部署障碍并按风险分级处理。V4.0 新增**路径前缀注入*
 
 详细修复规则见 [fixers.md](fixers.md)。
 
-### 步骤 3：Dockerfile 生成（智能判断）
+### 步骤 3：Dockerfile 生成与构建策略选择（智能判断）
 
-AI 根据项目分析结果定制生成 Dockerfile。V4.0 在 Dockerfile 中注入 `APP_PREFIX` 环境变量：
+AI 根据项目分析结果定制生成 Dockerfile。V4.0 在 Dockerfile 中注入 `APP_PREFIX` 环境变量。V4.2 新增构建策略选择。
 
-```dockerfile
-ENV APP_PREFIX=/app/{app_id}
+**构建策略决策（V4.2 新增）：**
+
 ```
+1. 判断是否为前端项目（构建产物为静态文件）
+   ├─ 否 → 策略 A：容器内构建（需 node/python 镜像）
+   └─ 是 → 检查 {registry}/node:18-alpine 是否可用
+       ├─ 可用 → 策略 A：容器内多阶段构建
+       └─ 不可用 → 策略 B：本地构建降级（仅需 nginx 镜像）
+```
+
+**策略 A（容器内构建）**：正常流程，在服务器上 docker build。
+
+**策略 B（本地构建降级）**：
+1. AI 在本地执行 `npm install && npm run build` 生成 `dist/`
+2. Dockerfile 只需 nginx 镜像（仓库中已有），COPY `dist/` 到 nginx
+3. 打包时**不排除 `dist/` 目录**
+4. 告知用户：“node 镜像在仓库中不可用，已使用本地构建策略”
 
 标准 Dockerfile（如 Express 单阶段）自动生成；复杂 Dockerfile（如多阶段构建）按高风险处理，暂停确认。
 
-所有基础镜像使用私有仓库地址 `repo-test.thfund.work/thfund/harbor/release/basictech/`。同时生成 `.dockerignore`（排除 node_modules、.git、.publish_backup 等）。
+所有基础镜像使用私有仓库地址 `repo-test.thfund.work/thfund/harbor/release/basictech/`。同时生成 `.dockerignore`（排除 node_modules、.git、.publish_backup 等）。V4.1 新增 Nginx 镜像双路径覆盖（见 [dockerfiles.md](dockerfiles.md)）。
 
 详细模板和策略见 [dockerfiles.md](dockerfiles.md)。
 
 ### 步骤 4：打包与上传（自动，无交互）
 
+**策略 A（容器内构建）**：打包源码（排除构建产物）
 ```bash
-# 打包（排除不必要文件）
+tar czf /tmp/{app_id}.tar.gz \
+  --exclude='node_modules' --exclude='.git' \
+  --exclude='.publish_backup' --exclude='__pycache__' \
+  --exclude='.env' --exclude='*.log' --exclude='dist' .
+```
+
+**策略 B（本地构建降级）**：先执行本地构建，打包时包含 dist/
+```bash
+# 1. 本地构建
+npm install && npm run build
+
+# 2. 打包（包含 dist/，排除 node_modules）
 tar czf /tmp/{app_id}.tar.gz \
   --exclude='node_modules' --exclude='.git' \
   --exclude='.publish_backup' --exclude='__pycache__' \
   --exclude='.env' --exclude='*.log' .
+```
 
+```bash
 # 上传
 scp -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
   /tmp/{app_id}.tar.gz deploy@{host}:/home/deploy/apps/{app_id}/
@@ -104,41 +138,44 @@ scp -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
 
 实时展示上传进度。
 
-### 步骤 5：服务器端构建与端口分配（自动，无交互）
+### 步骤 5：服务器端构建与容器启动（自动，无交互）
 
 ```bash
 # 解压并构建
 ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
   deploy@{host} "cd /home/deploy/apps/{app_id} && tar xzf {app_id}.tar.gz && docker build -t {app_id}:latest ."
 
-# 查询已用端口，分配可用端口
+# 启动容器（加入 publish-net 网络，无需端口映射）
 ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
-  deploy@{host} "docker ps --format '{{.Ports}}' | sed -n 's/.*127\.0\.0\.1:\([0-9]*\).*/\1/p'"
-
-# 启动容器（端口绑定 127.0.0.1，不对外暴露）
-ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
-  deploy@{host} "docker run -d --name {app_id} -p 127.0.0.1:{port}:{inner_port} \
+  deploy@{host} "docker run -d --name {app_id} --network publish-net \
   --restart unless-stopped --memory=512m --memory-swap=512m --cpus=1.0 \
   --log-opt max-size=10m --log-opt max-file=3 \
-  -e PORT={inner_port} -e APP_PREFIX=/app/{app_id} {app_id}:latest"
+  -e PORT={inner_port} -e APP_PREFIX=/app/{app_id} \
+  {app_id}:latest"
 ```
 
-**关键变更**：容器端口绑定 `127.0.0.1`，外部不可直接访问，仅 Nginx 网关可转发。
+**V4.1 关键变更**：
+- 容器加入 `publish-net` 自定义网络，通过容器名 DNS 解析通信
+- **不再需要端口映射**（`-p 127.0.0.1:{port}:{inner_port}`），消除端口分配步骤和端口冲突风险
+- Nginx 网关通过容器名 `{app_id}` 访问应用，IP 变化不影响
 
 实时展示 docker build 输出。
 
 ### 步骤 6：Nginx 路由配置（自动，无交互）
 
-容器启动后，追加 Nginx location 配置并重载：
+容器启动后，通过 SCP + tee 方式安全写入 Nginx 配置（避免 `sed -i` 破坏 bind mount inode）：
 
 ```bash
-# 追加 location 块到 publish_apps.conf（宿主机路径）
-ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
-  deploy@{host} "cat >> /home/deploy/nginx/conf.d/publish_apps.conf << 'NGINX_EOF'
+# 1. 读取当前配置内容
+CURRENT_CONF=$(ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "cat /home/deploy/nginx/conf.d/publish_apps.conf")
+
+# 2. 追加新 location 块（proxy_pass 使用容器名）
+NEW_CONF="${CURRENT_CONF}
 
 # --- {app_id}: {app_name} ---
 location /app/{app_id}/ {
-    proxy_pass http://127.0.0.1:{port}/;
+    proxy_pass http://{app_id}:{inner_port}/;
     proxy_set_header Host \$host;
     proxy_set_header X-Real-IP \$remote_addr;
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -149,26 +186,74 @@ location /app/{app_id}/ {
     proxy_connect_timeout 60s;
     proxy_send_timeout 60s;
     proxy_read_timeout 60s;
-}
-NGINX_EOF"
+}"
 
-# 验证并重载 Nginx（通过 docker exec）
+# 3. 上传到临时文件
+echo "$NEW_CONF" | ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "cat > /tmp/publish_apps_new.conf"
+
+# 4. 通过 tee 写入容器内 bind mount 文件（安全，不破坏 inode）
+ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "docker exec -i publish-gateway tee /usr/local/nginx/conf.d/publish_apps.conf < /tmp/publish_apps_new.conf > /dev/null"
+
+# 5. 同步更新宿主机文件（供下次读取）
+ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "cp /tmp/publish_apps_new.conf /home/deploy/nginx/conf.d/publish_apps.conf"
+
+# 6. 验证并重载 Nginx
 ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
   deploy@{host} "docker exec publish-gateway nginx -t && docker exec publish-gateway nginx -s reload"
 ```
 
-**说明**：Nginx 运行在 `publish-gateway` 容器中，配置文件通过 Docker volume 挂载。宿主机路径 `/home/deploy/nginx/conf.d/publish_apps.conf` 对应容器内 `/usr/local/nginx/conf.d/publish_apps.conf`。
+**V4.1 关键变更**：
+- `proxy_pass` 从 `http://127.0.0.1:{port}/` 改为 `http://{app_id}:{inner_port}/`（使用容器名）
+- 配置写入从 `cat >>`（heredoc 追加）改为 SCP 上传 + `docker exec tee` 写入
+- `tee` 打开现有文件描述符写入，不改变 inode，保证 bind mount 一致性
+- 失败时自动回退：停止容器 → 直接写入宿主机文件 → 启动容器
 
 详细部署命令见 [deploy.md](deploy.md)。
 
-### 步骤 7：健康检查（自动，无交互）
+### 步骤 7：配置验证（V4.1 新增，自动，无交互）
 
-V4.0 通过 Nginx 路径检查（而非直接访问容器端口）：
+Nginx 配置写入后，执行 5 步验证：
+
+```bash
+# 1. 验证容器内配置内容与宿主机一致
+HOST_CONTENT=$(ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "cat /home/deploy/nginx/conf.d/publish_apps.conf")
+CONTAINER_CONTENT=$(ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "docker exec publish-gateway cat /usr/local/nginx/conf.d/publish_apps.conf")
+# 如不一致 → 自动执行容器重启修复：
+#   docker stop publish-gateway && docker start publish-gateway && sleep 2
+
+# 2. 验证 Nginx 配置语法
+ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "docker exec publish-gateway nginx -t"
+# 失败则回滚配置文件（从备份恢复）
+
+# 3. 验证容器间 DNS 解析
+ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "docker exec publish-gateway getent hosts {app_id}"
+# 失败则检查网络连接：docker network connect publish-net {app_id}
+
+# 4. 验证容器间连通性
+ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "docker exec publish-gateway curl -s -o /dev/null -w '%{http_code}' http://{app_id}:{inner_port}/"
+# 失败则检查容器状态
+
+# 5. 通过网关路径健康检查
+ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
+  deploy@{host} "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/app/{app_id}/"
+```
+
+### 步骤 8：健康检查（自动，无交互）
+
+V4.1 通过 Nginx 路径检查（验证通过网关访问应用）：
 
 | 应用类型 | 检查方式 |
 |---------|---------|
 | HTTP 服务 | `curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/app/{app_id}/` |
-| WebSocket/TCP | `nc -z localhost {port}`（直接检查容器端口） |
+| WebSocket/TCP | `docker exec publish-gateway curl -s http://{app_id}:{inner_port}/` |
 | 无 HTTP 入口 | `docker inspect --format '{{.State.Running}}' {app_id}` |
 
 重试 3 次，间隔 2 秒。通过则部署成功，失败则保留容器并展示日志。
@@ -199,9 +284,9 @@ V4.0 通过 Nginx 路径检查（而非直接访问容器端口）：
 
 同一项目再次 `/publish` 时：
 
-1. 从 `~/.publish/apps.json` 读取原端口、容器名、路径前缀、部署模式
-2. 停止旧容器 → 上传新代码 → 构建新镜像 → 启动新容器（复用原端口，绑定 127.0.0.1）
-3. **Nginx 路由更新**：重新部署时路径前缀不变，Nginx location 无需修改（端口和路径均复用）
+1. 从 `~/.publish/apps.json` 读取原容器名、路径前缀、部署模式
+2. 停止旧容器 → 上传新代码 → 构建新镜像 → 启动新容器（`--network publish-net`，复用原容器名）
+3. **Nginx 路由无需修改**：容器名不变，proxy_pass 自动解析到新容器
 4. 健康检查通过 Nginx 路径 → 删除旧容器，更新版本号
 5. 健康检查失败 → 保留新容器供排查
 
@@ -215,13 +300,14 @@ V4.0 通过 Nginx 路径检查（而非直接访问容器端口）：
 | `/publish stop` | 停止应用（单容器：docker stop；compose：docker compose stop） |
 | `/publish restart` | 重启应用 |
 | `/publish logs` | 查看最近 100 行日志 |
-| `/publish remove` | 删除应用（需用户确认，同时删除 Nginx location 块） |
+| `/publish remove` | 删除应用（需用户确认，同时删除 Nginx location 块并断开网络） |
 
 **删除应用时**，需同步执行：
 1. 停止并删除 Docker 容器
-2. 通过 `sed` 删除 `/home/deploy/nginx/conf.d/publish_apps.conf` 中对应的 location 块
-3. 执行 `docker exec publish-gateway nginx -t && docker exec publish-gateway nginx -s reload`
-4. 更新本地 apps.json
+2. 断开容器与 `publish-net` 网络的连接（`docker network disconnect publish-net {app_id} 2>/dev/null || true`）
+3. 生成新的完整配置文件（移除对应 location 块）→ SCP 上传 → `docker exec tee` 写入容器
+4. 执行 `docker exec publish-gateway nginx -t && docker exec publish-gateway nginx -s reload`
+5. 更新本地 apps.json
 
 用户可用自然语言描述应用（如"停掉报表应用"），AI 从 apps.json 匹配。
 
@@ -235,6 +321,8 @@ V4.0 通过 Nginx 路径检查（而非直接访问容器端口）：
 | 容器启动后退出 | 读取 docker logs，AI 分析错误，保留容器供排查 |
 | 健康检查超时 | 保留容器，展示最近 20 行日志 |
 | Nginx 配置语法错误 | `nginx -t` 失败时回滚配置文件，提示用户 |
+| 配置验证不一致 | 自动执行容器重启修复 bind mount |
+| DNS 解析失败 | 检查容器是否加入 publish-net 网络 |
 | 磁盘空间不足 | 提示清理旧应用释放空间 |
 
 **AI 核心优势**：读取日志理解错误原因，用自然语言向用户解释并给修复建议。
@@ -260,12 +348,13 @@ V4.0 通过 Nginx 路径检查（而非直接访问容器端口）：
 }
 ```
 
-**新增字段说明**：
+**字段说明**：
 
 | 字段 | 说明 |
 |------|------|
 | `path` | Nginx 路径前缀，格式 `/app/{app_id}/` |
 | `url` | 完整访问 URL，格式 `http://{host}:{nginx_port}/app/{app_id}/` |
+| `port` | 内部端口（仅记录用，V4.1 不再使用端口映射，proxy_pass 通过容器名访问） |
 
 ## 配置文件
 
@@ -283,11 +372,12 @@ V4.0 通过 Nginx 路径检查（而非直接访问容器端口）：
   "nginx_port": 8080,
   "nginx_conf_dir": "/home/deploy/nginx/conf.d",
   "nginx_apps_conf": "publish_apps.conf",
-  "nginx_container": "publish-gateway"
+  "nginx_container": "publish-gateway",
+  "docker_network": "publish-net"
 }
 ```
 
-**Nginx 相关字段说明**：
+**Nginx 与网络相关字段说明**：
 
 | 字段 | 说明 |
 |------|------|
@@ -295,6 +385,7 @@ V4.0 通过 Nginx 路径检查（而非直接访问容器端口）：
 | `nginx_conf_dir` | 宿主机 Nginx 配置目录（`/home/deploy/nginx/conf.d`） |
 | `nginx_apps_conf` | 应用路由配置文件名（`publish_apps.conf`） |
 | `nginx_container` | Nginx 容器名称（`publish-gateway`） |
+| `docker_network` | 自定义 Docker 网络名（`publish-net`），容器间通过此网络以容器名通信（V4.1 新增） |
 
 配置和密钥由平台管理员预置在 Skill 包 `config/` 目录中，首次运行自动复制，用户全程无感知。
 
