@@ -4,9 +4,9 @@
 
 ---
 
-## 1. 三维度分析策略
+## 1. 四维度分析策略
 
-AI 通过三个维度递进式理解项目，而非简单的文件名匹配。
+AI 通过四个维度递进式理解项目，而非简单的文件名匹配。
 
 ### 维度一：文件结构分析
 
@@ -72,6 +72,58 @@ Python 项目：
   → 判断需要数据库
 ```
 
+### 维度四：路径修复策略分析（V4.0 新增）
+
+根据应用类型判断是否需要路径前缀注入，以及具体的修复策略。这是 V4.0 新增的分析维度，用于支持 Nginx 路径前缀转发模式。
+
+```
+路径修复策略判断：
+  ├─ 纯静态站点（HTML/CSS/JS）
+  │    → 需要相对路径修复（HTML/CSS 绝对路径 → 相对路径）
+  │    → needs_path_fix: true, path_fix_strategy: "relative_path"
+  │
+  ├─ Next.js 全栈
+  │    → 需要 basePath 注入（next.config.js）
+  │    → needs_path_fix: true, path_fix_strategy: "basePath"
+  │
+  ├─ Nuxt.js 全栈
+  │    → 需要 router base 注入（nuxt.config.js）
+  │    → needs_path_fix: true, path_fix_strategy: "router_base"
+  │
+  ├─ React + Vite 前端
+  │    → 需要 base 注入（vite.config.js）
+  │    → needs_path_fix: true, path_fix_strategy: "vite_base"
+  │
+  ├─ 前后端分离（client + server）
+  │    → 需要前端 base + API 路径修复
+  │    → needs_path_fix: true, path_fix_strategy: "vite_base"
+  │
+  ├─ Express/Koa/Fastify（有静态文件托管或路由）
+  │    → 需要 APP_PREFIX 环境变量注入
+  │    → needs_path_fix: true, path_fix_strategy: "APP_PREFIX"
+  │
+  ├─ 纯 API 后端（无 HTML 页面）
+  │    → 不需要路径修复（Nginx 自动剥离前缀）
+  │    → needs_path_fix: false, path_fix_strategy: "none"
+  │
+  └─ 已有 Dockerfile
+       → AI 评估现有路径处理逻辑
+       → needs_path_fix: 待评估, path_fix_strategy: "evaluate"
+```
+
+**判断依据汇总：**
+
+| 应用类型 | needs_path_fix | path_fix_strategy | 修复方式 |
+|---------|---------------|-------------------|---------|
+| 纯静态站点 | true | `relative_path` | HTML/CSS 绝对路径 → 相对路径 |
+| Next.js | true | `basePath` | 注入 next.config.js basePath |
+| Nuxt.js | true | `router_base` | 注入 nuxt.config.js router.base |
+| React + Vite | true | `vite_base` | 注入 vite.config.js base |
+| 前后端分离 | true | `vite_base` | 前端 base + API 路径修复 |
+| Express（有静态托管） | true | `APP_PREFIX` | 注入 APP_PREFIX 环境变量 |
+| 纯 API 后端 | false | `none` | 无需修复（Nginx 自动剥离前缀） |
+| 已有 Dockerfile | 待评估 | `evaluate` | AI 评估现有路径处理 |
+
 ---
 
 ## 2. 各语言/框架识别规则
@@ -104,6 +156,8 @@ Python 项目：
   "database_type": "none",
   "has_frontend": false,
   "has_dockerfile": false,
+  "needs_path_fix": true,
+  "path_fix_strategy": "APP_PREFIX",
   "notes": "Express 后端服务，监听 3000 端口，无数据库依赖"
 }
 ```
@@ -136,6 +190,8 @@ Python 项目：
   "database_type": "none",
   "has_frontend": false,
   "has_dockerfile": false,
+  "needs_path_fix": false,
+  "path_fix_strategy": "none",
   "notes": "FastAPI 服务，uvicorn 启动，监听 8000 端口"
 }
 ```
@@ -167,6 +223,8 @@ Python 项目：
   "database_type": "none",
   "has_frontend": true,
   "has_dockerfile": false,
+  "needs_path_fix": true,
+  "path_fix_strategy": "relative_path",
   "notes": "纯静态站点，nginx 托管，无构建步骤"
 }
 ```
@@ -200,6 +258,8 @@ Python 项目：
   "database_type": "none",
   "has_frontend": true,
   "has_dockerfile": false,
+  "needs_path_fix": true,
+  "path_fix_strategy": "basePath",
   "notes": "Next.js 全栈应用，配置了 standalone 输出，需多阶段构建"
 }
 ```
@@ -233,6 +293,8 @@ Python 项目：
   "database_type": "none",
   "has_frontend": true,
   "has_dockerfile": false,
+  "needs_path_fix": true,
+  "path_fix_strategy": "vite_base",
   "notes": "前后端分离项目，前端 React+Vite 构建到 dist/，后端 Express 托管静态文件"
 }
 ```
@@ -264,6 +326,8 @@ Python 项目：
   "database_type": "postgresql",
   "has_frontend": false,
   "has_dockerfile": false,
+  "needs_path_fix": true,
+  "path_fix_strategy": "APP_PREFIX",
   "notes": "Express + PostgreSQL，使用 Prisma ORM，需 docker compose 编排"
 }
 ```
@@ -296,6 +360,8 @@ Python 项目：
   "database_type": "none",
   "has_frontend": false,
   "has_dockerfile": false,
+  "needs_path_fix": true,
+  "path_fix_strategy": "APP_PREFIX",
   "notes": "Express + TypeScript，需先编译到 dist/ 再运行"
 }
 ```
@@ -321,6 +387,8 @@ AI 分析完成后，输出以下结构化 JSON。各字段含义：
 | `has_frontend` | boolean | 是 | 是否包含前端资源 |
 | `has_dockerfile` | boolean | 是 | 项目是否已有 Dockerfile |
 | `notes` | string | 是 | AI 自然语言描述对项目的理解 |
+| `needs_path_fix` | boolean | 是 | 是否需要路径前缀修复（V4.0 新增） |
+| `path_fix_strategy` | string | 是 | 路径修复策略：`relative_path` / `basePath` / `router_base` / `vite_base` / `APP_PREFIX` / `none` / `evaluate`（V4.0 新增） |
 
 ---
 
@@ -337,5 +405,7 @@ AI 语义理解相比固定规则匹配的核心优势：
 | Next.js 项目配置了 standalone 输出 | 用通用模板，镜像 200MB+ | AI 发现 standalone 配置，用多阶段构建，镜像 50MB |
 | Node.js 项目依赖了 sharp（原生模块） | 用 alpine 镜像，构建失败 | AI 发现原生模块依赖，改用 slim 镜像 |
 | Express 项目用了 ts-node（TypeScript） | 直接 node server.js 启动失败 | AI 发现有 tsconfig.json，先编译再运行 |
+| 静态站点部署到 Nginx 路径前缀下 | 资源 404，页面样式丢失 | AI 检测到 HTML 绝对路径，自动修复为相对路径 |
+| Next.js 部署到路径前缀下 | 路由和资源全部 404 | AI 自动注入 basePath 配置，框架自动处理前缀 |
 
 **AI 分析的核心原则：** 不依赖文件名和字段名做判断，而是真正读取代码内容，理解代码在做什么，然后做出合理的分析结论。`notes` 字段用于记录 AI 的理解过程，便于后续模块决策和用户确认。

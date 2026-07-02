@@ -1,10 +1,10 @@
 # 代码修复详细规则
 
-> 本文档定义 Code Fixer 模块的修复策略、风险分级和安全机制。AI 检测 vibecoding 产出代码中的常见部署障碍，按风险等级决定自动执行或暂停确认。
+> 本文档定义 Code Fixer 模块的修复策略、风险分级和安全机制。AI 检测 vibecoding 产出代码中的常见部署障碍，按风险等级决定自动执行或暂停确认。V4.0 新增路径前缀注入修复能力。
 
 ---
 
-## 1. 四类问题修复
+## 1. 五类问题修复
 
 ### 1.1 端口写死
 
@@ -80,32 +80,33 @@ axios.defaults.baseURL = 'http://localhost:3001'
 axios.get('http://localhost:3001/api/data')
 const ws = new WebSocket('ws://localhost:3001')
 
-// AI 修复为（同源访问，前后端在同一容器内）：
-const API_BASE = ''
-fetch('/api/users')
-axios.defaults.baseURL = ''
-axios.get('/api/data')
-const ws = new WebSocket(`ws://${window.location.host}`)
+// AI 修复为（同源访问 + 路径前缀，V4.0）：
+const API_BASE = '/app/{app_id}'
+fetch(`${API_BASE}/api/users`)
+axios.defaults.baseURL = '/app/{app_id}'
+axios.get(`${API_BASE}/api/data`)
+const ws = new WebSocket(`ws://${window.location.host}/app/{app_id}`)
 ```
 
 **修复原则：**
-- 如果前后端部署在同一容器中（后端托管前端静态文件），改为同源访问
+- 如果前后端部署在同一容器中（后端托管前端静态文件），改为同源 + 路径前缀访问
 - 如果前后端分离部署在不同容器中，改为读取环境变量：`process.env.API_URL || ''`
 
 **AI 优势：** 理解前端的 API 调用模式，知道哪些需要改、哪些不该改（如第三方 API 地址不应修改）。
 
 ---
 
-### 1.3 HTML 绝对路径
+### 1.3 HTML/CSS 绝对路径
 
-**问题：** 静态站点的 HTML 文件中使用绝对路径（`/style.css`），在非根路径部署时资源加载失败。
+**问题：** 静态站点的 HTML/CSS 文件中使用绝对路径（`/style.css`），在 Nginx 路径前缀模式下资源加载失败。
 
 **检测方法：**
-- AI 扫描所有 `.html` 文件
-- 检查 `<link href="/...">` / `<script src="/...">` / `<img src="/...">` 标签
+- AI 扫描所有 `.html` 和 `.css` 文件
+- HTML：检查 `<link href="/...">` / `<script src="/...">` / `<img src="/...">` 标签
+- CSS：检查 `url(/...)` 引用
 - 排除以 `http://` / `https://` / `//` 开头的路径（这些是外部资源）
 
-**修复示例：**
+**HTML 修复示例：**
 
 ```html
 <!-- AI 检测到的绝对路径 -->
@@ -121,6 +122,18 @@ const ws = new WebSocket(`ws://${window.location.host}`)
 <img src="./images/logo.png" />
 <script src="./js/app.js"></script>
 <link href="./favicon.ico" />
+```
+
+**CSS 修复示例：**
+
+```css
+/* AI 检测到的绝对路径 */
+background: url(/images/bg.jpg);
+background-image: url(/assets/hero.png);
+
+/* AI 修复为相对路径 */
+background: url(../images/bg.jpg);
+background-image: url(../assets/hero.png);
 ```
 
 **不修改的情况：**
@@ -203,9 +216,171 @@ engine = create_engine(os.environ.get('DATABASE_URL', 'postgresql://user:pass@lo
 
 ---
 
+### 1.5 路径前缀注入（V4.0 新增）
+
+**问题：** V4.0 中所有应用通过 Nginx 按路径前缀 `/app/{app_id}/` 转发。即使 Nginx 自动剥离前缀，应用返回的 HTML 中绝对路径资源引用仍会断裂（浏览器按原始 URL 请求 `/style.css`，但正确路径是 `/app/{app_id}/style.css`）。
+
+**前置条件：** Project Analyzer 输出 `needs_path_fix: true` 时执行。
+
+**修复流程：**
+
+```
+1. 计算 app_path = /app/{app_id}/
+
+2. 根据 app_type 选择修复策略：
+   ├─ static → 修复 HTML/CSS 绝对路径（见 1.3）
+   ├─ nextjs → 注入 next.config.js basePath
+   ├─ nuxt → 注入 nuxt.config.js router.base
+   ├─ vite/react → 注入 vite.config.js base
+   ├─ express → 注入 APP_PREFIX 使用代码（中风险确认）
+   └─ frontend-backend → 前端注入 base + 后端 API 路径修复（中风险确认）
+
+3. 低风险自动执行，中风险暂停确认
+
+4. 修复后验证：扫描代码中是否还有未处理的绝对路径
+```
+
+#### 1.5.1 纯静态站点
+
+**策略**：HTML/CSS 绝对路径 → 相对路径（低风险，自动执行）
+
+详见 1.3 节。修复后扫描验证无以 `/` 开头的资源引用（排除 CDN 和协议绝对路径）。
+
+#### 1.5.2 Next.js
+
+**策略**：注入 `basePath` 配置（低风险，自动执行）
+
+**检测**：存在 `next.config.js` 或 `next.config.mjs`
+
+**修复**：注入或合并 basePath 配置
+
+```javascript
+// next.config.js（Skill 自动注入或合并）
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  basePath: '/app/app-001',  // 路径前缀
+}
+
+module.exports = nextConfig
+```
+
+Next.js 设置 basePath 后自动处理：
+- 所有 `<Link>` 组件自动加前缀
+- 所有 `<Image>`、`<Script>` 组件自动加前缀
+- `/api/*` 路由自动适配
+- `next/router` 的 push/replace 自动加前缀
+
+**无需修改业务代码。**
+
+#### 1.5.3 Nuxt.js
+
+**策略**：注入 `router.base` 配置（低风险，自动执行）
+
+**检测**：存在 `nuxt.config.js` 或 `nuxt.config.ts`
+
+**修复**：
+
+```javascript
+// nuxt.config.js（Skill 自动注入）
+export default {
+  router: {
+    base: '/app/app-001/'
+  }
+}
+```
+
+Nuxt.js 设置 router base 后自动处理所有路由和资源引用的前缀。
+
+#### 1.5.4 React + Vite
+
+**策略**：注入 `base` 配置（低风险，自动执行）
+
+**检测**：存在 `vite.config.js` 或 `vite.config.ts`
+
+**修复**：
+
+```javascript
+// vite.config.js（Skill 自动注入）
+import { defineConfig } from 'vite'
+
+export default defineConfig({
+  base: '/app/app-001/',  // 所有静态资源自动加前缀
+})
+```
+
+Vite 设置 base 后，构建产物的所有资源引用自动加前缀。
+
+#### 1.5.5 前后端分离
+
+**策略**：前端注入 base + API 调用路径修复（中风险，暂停确认）
+
+**检测**：项目同时存在 `client/` 和 `server/` 目录
+
+**修复**：
+
+```javascript
+// 1. 前端注入 Vite base（低风险，自动执行）
+// vite.config.js
+export default defineConfig({
+  base: '/app/app-001/',
+})
+
+// 2. API 调用路径修复（中风险，暂停确认）
+// 修复前：
+const API_BASE = 'http://localhost:3001'
+fetch('/api/users')
+axios.defaults.baseURL = 'http://localhost:3001'
+
+// 修复后：
+const API_BASE = '/app/app-001'  // 同源 + 路径前缀
+fetch(`${API_BASE}/api/users`)
+axios.defaults.baseURL = '/app/app-001'
+```
+
+#### 1.5.6 Express 应用
+
+**策略**：注入 `APP_PREFIX` 环境变量（中风险，暂停确认）
+
+**检测**：Express/Koa/Fastify 后端服务，有静态文件托管或路由挂载
+
+**修复**：
+
+```javascript
+// Skill 自动注入 APP_PREFIX 使用代码
+// docker run 时注入 -e APP_PREFIX=/app/app-001
+
+// 应用代码修改（Skill 自动注入）：
+const APP_PREFIX = process.env.APP_PREFIX || ''
+
+// 静态文件托管加前缀
+app.use(APP_PREFIX, express.static('public'))
+
+// 路由挂载加前缀
+app.use(APP_PREFIX, router)
+
+// API 路由
+app.use(APP_PREFIX + '/api', apiRouter)
+```
+
+**同时**在 Dockerfile 中注入 `ENV APP_PREFIX=/app/{app_id}`，在 `docker run` 时注入 `-e APP_PREFIX=/app/{app_id}`。
+
+#### 1.5.7 已有 Dockerfile 的路径处理
+
+**策略**：评估现有构建逻辑（中风险，暂停确认）
+
+**检测**：项目已有 `Dockerfile`
+
+**处理**：
+1. AI 读取现有 Dockerfile，理解构建逻辑
+2. 检查是否已处理路径前缀（如已有 base 配置或 APP_PREFIX）
+3. 如未处理，根据应用类型建议注入路径前缀修复
+4. 展示修改内容 + 风险说明，等待用户确认
+
+---
+
 ## 2. 风险分级标准
 
-AI 修复代码时遵循**智能判断模式**——低风险修改自动执行，高风险修改暂停等待用户确认。
+AI 修复代码时遵循**智能判断模式**——低风险修改自动执行，中风险修改暂停确认，高风险修改暂停等待用户确认。
 
 ### 2.1 低风险（自动执行，事后告知）
 
@@ -213,10 +388,24 @@ AI 修复代码时遵循**智能判断模式**——低风险修改自动执行�
 |---------|------|------|
 | 端口写死 → 环境变量 | `app.listen(3000)` → `app.listen(process.env.PORT \|\| 3000)` | 不影响业务逻辑，纯配置修改 |
 | HTML 绝对路径 → 相对路径 | `/style.css` → `./style.css` | 不影响功能，仅修正路径引用 |
+| CSS 绝对路径 → 相对路径 | `url(/images/x.jpg)` → `url(../images/x.jpg)` | 不影响功能，仅修正资源引用 |
+| Next.js basePath 注入 | 注入 `basePath: '/app/app-001'` | 框架内置能力，自动处理所有前缀 |
+| Nuxt.js router base 注入 | 注入 `router: { base: '/app/app-001/' }` | 框架内置能力，自动处理所有前缀 |
+| Vite base 注入 | 注入 `base: '/app/app-001/'` | 构建工具内置能力，自动处理资源前缀 |
 
 **处理方式：** AI 自动执行修改，完成后告知用户改了什么。
 
-### 2.2 高风险（暂停确认，用户选择是否执行）
+### 2.2 中风险（暂停确认，用户选择是否执行）
+
+| 修改类型 | 示例 | 理由 |
+|---------|------|------|
+| API 调用路径修复 | `fetch('/api/x')` → `fetch('/app/app-001/api/x')` | 改变请求路径，可能影响功能 |
+| Express APP_PREFIX 注入 | `app.use(express.static('public'))` → `app.use(APP_PREFIX, ...)` | 修改路由挂载方式，影响应用行为 |
+| 已有 Dockerfile 路径处理 | 评估并修改现有构建逻辑 | 构建逻辑变更，可能出错 |
+
+**处理方式：** AI 暂停，列出修改内容和风险说明，询问用户是否执行。
+
+### 2.3 高风险（暂停确认，用户选择是否执行）
 
 | 修改类型 | 示例 | 理由 |
 |---------|------|------|
