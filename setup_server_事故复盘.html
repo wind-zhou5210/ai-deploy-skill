@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>setup_server.sh 脚本导致堡垒机登录失败事故复盘</title>
+    <style>
+        :root {
+            --bg: #0d1117;
+            --surface: #161b22;
+            --border: #30363d;
+            --text: #c9d1d9;
+            --text-secondary: #8b949e;
+            --accent: #58a6ff;
+            --danger: #f85149;
+            --success: #3fb950;
+            --warning: #d29922;
+            --code-bg: #1c2128;
+        }
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            line-height: 1.7;
+            padding: 2rem;
+            max-width: 960px;
+            margin: 0 auto;
+        }
+        h1 {
+            font-size: 1.8rem;
+            color: var(--danger);
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 1rem;
+            margin-bottom: 2rem;
+        }
+        h2 {
+            font-size: 1.35rem;
+            color: var(--accent);
+            margin-top: 2.5rem;
+            margin-bottom: 1rem;
+            border-left: 3px solid var(--accent);
+            padding-left: 0.75rem;
+        }
+        h3 {
+            font-size: 1.1rem;
+            color: var(--text);
+            margin-top: 1.5rem;
+            margin-bottom: 0.75rem;
+        }
+        p {
+            margin-bottom: 1rem;
+            color: var(--text);
+        }
+        ul, ol {
+            margin-bottom: 1rem;
+            padding-left: 1.5rem;
+        }
+        li {
+            margin-bottom: 0.5rem;
+        }
+        code {
+            font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+            background: var(--code-bg);
+            color: var(--warning);
+            padding: 0.15rem 0.4rem;
+            border-radius: 4px;
+            font-size: 0.9rem;
+        }
+        pre {
+            background: var(--code-bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 1rem 1.25rem;
+            overflow-x: auto;
+            margin-bottom: 1rem;
+        }
+        pre code {
+            background: none;
+            color: var(--text);
+            padding: 0;
+            font-size: 0.85rem;
+            line-height: 1.6;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-bottom: 1rem;
+        }
+        th, td {
+            border: 1px solid var(--border);
+            padding: 0.6rem 0.9rem;
+            text-align: left;
+        }
+        th {
+            background: var(--surface);
+            color: var(--accent);
+            font-weight: 600;
+        }
+        tr:nth-child(even) {
+            background: var(--surface);
+        }
+        .badge {
+            display: inline-block;
+            padding: 0.15rem 0.6rem;
+            border-radius: 12px;
+            font-size: 0.8rem;
+            font-weight: 600;
+            margin-right: 0.5rem;
+        }
+        .badge-danger { background: rgba(248,81,73,0.15); color: var(--danger); }
+        .badge-warning { background: rgba(210,153,34,0.15); color: var(--warning); }
+        .badge-success { background: rgba(63,185,80,0.15); color: var(--success); }
+        .callout {
+            border-left: 4px solid;
+            border-radius: 0 8px 8px 0;
+            padding: 0.75rem 1.25rem;
+            margin-bottom: 1rem;
+        }
+        .callout-danger { border-color: var(--danger); background: rgba(248,81,73,0.08); }
+        .callout-warning { border-color: var(--warning); background: rgba(210,153,34,0.08); }
+        .callout-success { border-color: var(--success); background: rgba(63,185,80,0.08); }
+        .callout-info { border-color: var(--accent); background: rgba(88,166,255,0.08); }
+        .timeline {
+            position: relative;
+            padding-left: 2rem;
+            margin-bottom: 1rem;
+        }
+        .timeline::before {
+            content: '';
+            position: absolute;
+            left: 0.5rem;
+            top: 0;
+            bottom: 0;
+            width: 2px;
+            background: var(--border);
+        }
+        .timeline-item {
+            position: relative;
+            margin-bottom: 1.5rem;
+        }
+        .timeline-item::before {
+            content: '';
+            position: absolute;
+            left: -1.75rem;
+            top: 0.4rem;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            border: 2px solid var(--border);
+            background: var(--bg);
+        }
+        .timeline-item.danger::before { border-color: var(--danger); background: var(--danger); }
+        .timeline-item.warning::before { border-color: var(--warning); }
+        .timeline-item.success::before { border-color: var(--success); background: var(--success); }
+        .timeline-item.info::before { border-color: var(--accent); }
+        .timeline-time {
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            margin-bottom: 0.25rem;
+        }
+        .timeline-title {
+            font-weight: 600;
+            margin-bottom: 0.25rem;
+        }
+        .timeline-body {
+            color: var(--text-secondary);
+            font-size: 0.9rem;
+        }
+        .footer {
+            margin-top: 3rem;
+            padding-top: 1rem;
+            border-top: 1px solid var(--border);
+            color: var(--text-secondary);
+            font-size: 0.85rem;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+
+<h1>setup_server.sh 脚本导致堡垒机登录失败事故复盘</h1>
+
+<p style="color: var(--text-secondary);">
+    <span class="badge badge-danger">P1 事故</span>
+    <span class="badge badge-warning">运维</span>
+    <span class="badge badge-info">SSH</span>
+    <span class="badge badge-info">Docker</span>
+</p>
+
+<table>
+    <tr>
+        <th>项目</th>
+        <th>内容</th>
+    </tr>
+    <tr>
+        <td>事故日期</td>
+        <td>2026-07-01</td>
+    </tr>
+    <tr>
+        <td>影响范围</td>
+        <td>堡垒机无法通过 devsu 账号登录服务器 10.74.194.174</td>
+    </tr>
+    <tr>
+        <td>持续时间</td>
+        <td>约 30 分钟</td>
+    </tr>
+    <tr>
+        <td>严重程度</td>
+        <td><span class="badge badge-danger">P1</span> 运维通道中断</td>
+    </tr>
+    <tr>
+        <td>恢复方式</td>
+        <td>通过 deploy 账号 + Docker 容器提权修改 SSH 配置并重启 sshd</td>
+    </tr>
+</table>
+
+<h2>1. 问题背景</h2>
+
+<p>在 AI 应用发布能力部署方案的实施过程中，需要在服务器上初始化部署环境。平台管理员通过 <code>setup_server.sh</code> 脚本在服务器 <code>10.74.194.174</code>（内网服务器，Anolis OS 8.2）上执行了自动化初始化操作。</p>
+
+<p>脚本成功完成了 deploy 用户创建、SSH 密钥配置、Docker 权限设置等 8 项配置，但在执行完成后发现：<strong>原有的堡垒机运维通道完全中断</strong>——通过堡垒机使用 devsu 账号登录时持续显示"认证失败"。</p>
+
+<div class="callout callout-danger">
+    <strong>关键影响：</strong>运维人员失去了对服务器的主要管理通道，只能通过 deploy 账号的 SSH 密钥登录。如果 deploy 密钥也出现问题，将导致服务器完全失联。
+</div>
+
+<h2>2. 问题根本原因</h2>
+
+<p>setup_server.sh 脚本在 Step 4（配置 SSH 安全基线）中，向 <code>/etc/ssh/sshd_config</code> 写入了以下配置：</p>
+
+<pre><code>AllowUsers deploy              # 仅允许 deploy 用户 SSH 登录
+PermitRootLogin no              # 禁止 root 登录
+PasswordAuthentication no       # 禁止密码认证
+PubkeyAuthentication yes        # 仅密钥认证
+MaxAuthTries 3                  # 最大尝试 3 次</code></pre>
+
+<p>其中两条配置直接导致 devsu 账号被锁定：</p>
+
+<table>
+    <tr>
+        <th>配置项</th>
+        <th>影响</th>
+        <th>严重程度</th>
+    </tr>
+    <tr>
+        <td><code>AllowUsers deploy</code></td>
+        <td>SSH 仅允许 deploy 用户登录，devsu 被排除在外</td>
+        <td><span class="badge badge-danger">致命</span></td>
+    </tr>
+    <tr>
+        <td><code>PasswordAuthentication no</code></td>
+        <td>禁止密码认证，堡垒机通过密码登录 devsu 的方式失效</td>
+        <td><span class="badge badge-danger">致命</span></td>
+    </tr>
+    <tr>
+        <td><code>PermitRootLogin no</code></td>
+        <td>root 也无法登录，减少了一个恢复通道</td>
+        <td><span class="badge badge-warning">严重</span></td>
+    </tr>
+</table>
+
+<div class="callout callout-warning">
+    <strong>根因总结：</strong>脚本设计时假设服务器上只需要 deploy 用户通过 SSH 访问，没有考虑服务器上已有 devsu 运维账号和堡垒机登录的场景。脚本缺少"保留现有用户"的逻辑。
+</div>
+
+<h2>3. 解决过程</h2>
+
+<h3>3.1 事故时间线</h3>
+
+<div class="timeline">
+    <div class="timeline-item success">
+        <div class="timeline-time">17:03 — 脚本执行成功</div>
+        <div class="timeline-title">setup_server.sh 8 步全部完成</div>
+        <div class="timeline-body">deploy 用户创建、密钥配置、Docker 权限、SSH 安全基线、部署目录、端口脚本、日志限制全部就绪。</div>
+    </div>
+    <div class="timeline-item danger">
+        <div class="timeline-time">17:10 — 发现问题</div>
+        <div class="timeline-title">堡垒机登录 devsu 失败</div>
+        <div class="timeline-body">通过堡垒机 SSH 登录 devsu@10.74.194.174 持续认证失败。</div>
+    </div>
+    <div class="timeline-item warning">
+        <div class="timeline-time">17:15 — 定位原因</div>
+        <div class="timeline-title">确认 AllowUsers 配置排除了 devsu</div>
+        <div class="timeline-body">分析 sshd_config，发现 AllowUsers deploy + PasswordAuthentication no 导致 devsu 无法登录。</div>
+    </div>
+    <div class="timeline-item warning">
+        <div class="timeline-time">17:20 — 尝试修复</div>
+        <div class="timeline-title">deploy 无 sudo 权限，无法直接修改</div>
+        <div class="timeline-body">deploy 不在 wheel/sudo 组中，sed 命令提示"权限不够"。</div>
+    </div>
+    <div class="timeline-item info">
+        <div class="timeline-time">17:22 — 制定方案</div>
+        <div class="timeline-title">通过 Docker 容器提权修改宿主文件</div>
+        <div class="timeline-body">deploy 在 docker 组中，可挂载宿主文件系统到容器中执行修改。</div>
+    </div>
+    <div class="timeline-item warning">
+        <div class="timeline-time">17:25 — 首次尝试失败</div>
+        <div class="timeline-title">alpine 镜像拉取超时</div>
+        <div class="timeline-body">Docker Hub 网络不通，无法拉取 alpine 镜像。</div>
+    </div>
+    <div class="timeline-item info">
+        <div class="timeline-time">17:26 — 使用私有镜像</div>
+        <div class="timeline-title">切换为内网 Harbor 私有镜像</div>
+        <div class="timeline-body">使用 <code>repo-test.thfund.work/thfund/harbor/release/basictech/nginx:1.15.12_v1.0.0</code> 镜像。</div>
+    </div>
+    <div class="timeline-item success">
+        <div class="timeline-time">17:28 — 配置修改成功</div>
+        <div class="timeline-title">AllowUsers 更新为 deploy devsu</div>
+        <div class="timeline-body">通过 Docker 挂载 /etc/ssh 目录，容器内 sed 修改成功。</div>
+    </div>
+    <div class="timeline-item warning">
+        <div class="timeline-time">17:29 — 重启尝试失败</div>
+        <div class="timeline-title">chroot 路径错误</div>
+        <div class="timeline-body"><code>chroot /hostroot/bin/sh</code> 报错 "Not a directory"，entrypoint 参数解析问题。</div>
+    </div>
+    <div class="timeline-item success">
+        <div class="timeline-time">17:32 — 重启成功</div>
+        <div class="timeline-title">nsenter / kill -HUP 重启 sshd</div>
+        <div class="timeline-body">通过 kill -HUP 发送信号给 sshd 主进程，优雅重载配置。</div>
+    </div>
+    <div class="timeline-item success">
+        <div class="timeline-time">17:35 — 恢复确认</div>
+        <div class="timeline-title">堡垒机 devsu 登录成功</div>
+        <div class="timeline-body">运维通道完全恢复。</div>
+    </div>
+</div>
+
+<h3>3.2 核心技术方案：Docker 容器提权</h3>
+
+<p>问题的核心矛盾：<strong>deploy 用户无 sudo 权限，但需要修改 <code>/etc/ssh/sshd_config</code> 并重启 sshd</strong>。解决方案是利用 deploy 在 docker 组中的权限，通过容器挂载宿主文件系统来绕过权限限制。</p>
+
+<h3>3.3 解决步骤详解</h3>
+
+<h4>步骤一：修改 SSH 配置文件</h4>
+
+<pre><code># 通过 Docker 挂载 /etc/ssh 目录到容器中
+# 在容器内以 root 身份执行 sed 修改配置
+docker run --rm --entrypoint sh \
+  -v /etc/ssh:/hostssh \
+  repo-test.thfund.work/thfund/harbor/release/basictech/nginx:1.15.12_v1.0.0 \
+  -c "sed -i 's/^AllowUsers deploy/AllowUsers deploy devsu/' /hostssh/sshd_config && grep AllowUsers /hostssh/sshd_config"
+
+# 输出：AllowUsers deploy devsu ✅</code></pre>
+
+<p><strong>原理</strong>：<code>-v /etc/ssh:/hostssh</code> 将宿主的 <code>/etc/ssh</code> 目录挂载到容器内，容器内进程以 root 运行，可以自由读写挂载的文件。<code>--entrypoint sh</code> 覆盖镜像默认的 nginx 启动命令，改为执行 shell 命令。</p>
+
+<h4>步骤二：重启 sshd 服务</h4>
+
+<p>配置修改后需要重启 sshd 使其生效。尝试了三种方式：</p>
+
+<table>
+    <tr>
+        <th>方式</th>
+        <th>命令</th>
+        <th>结果</th>
+    </tr>
+    <tr>
+        <td>chroot（失败）</td>
+        <td><code>chroot /hostroot systemctl restart sshd</code></td>
+        <td>entrypoint 参数解析错误，chroot 路径指向了 <code>/hostroot/bin/sh</code></td>
+    </tr>
+    <tr>
+        <td>nsenter（未验证）</td>
+        <td><code>nsenter -t 1 -m -u -i -n -- systemctl restart sshd</code></td>
+        <td>nginx 镜像可能不含 nsenter</td>
+    </tr>
+    <tr>
+        <td>kill -HUP（成功）</td>
+        <td><code>kill -HUP $(cat /hostrun/sshd.pid)</code></td>
+        <td><span class="badge badge-success">成功</span></td>
+    </tr>
+</table>
+
+<p>最终成功的命令：</p>
+
+<pre><code># 通过 Docker 挂载 /run 目录读取 sshd 的 PID
+# 发送 SIGHUP 信号让 sshd 优雅重载配置
+docker run --rm --privileged --pid=host \
+  -v /run:/hostrun \
+  --entrypoint sh \
+  repo-test.thfund.work/thfund/harbor/release/basictech/nginx:1.15.12_v1.0.0 \
+  -c "kill -HUP \$(cat /hostrun/sshd.pid)"</code></pre>
+
+<p><strong>原理</strong>：<code>--pid=host</code> 让容器共享宿主的进程命名空间，<code>-v /run:/hostrun</code> 挂载宿主 /run 目录以读取 sshd.pid。<code>kill -HUP</code> 发送 SIGHUP 信号，sshd 收到后会重新加载配置文件（不需要完全重启服务）。</p>
+
+<div class="callout callout-info">
+    <strong>技术要点：</strong><code>kill -HUP</code> 是最安全的 sshd 重载方式——不会断开当前 SSH 会话，只会让 sshd 重新读取配置。即使新配置有问题，当前连接也不会中断。
+</div>
+
+<h2>4. 技术细节深度分析</h2>
+
+<h3>4.1 Docker 组权限 = Root 权限</h3>
+
+<p>本次事故的恢复方案恰恰印证了之前技术审查中发现的安全问题：<strong>Docker 组成员权限等同于 root</strong>。</p>
+
+<p>setup_server.sh 脚本的设计是"deploy 无 sudo，但加入 docker 组"。这个设计的本意是限制 deploy 只能操作 Docker，不能管理系统。但实际上，docker 组权限可以轻松提权到 root：</p>
+
+<pre><code># 方式一：挂载根文件系统
+docker run -v /:/hostroot -it 镜像 chroot /hostroot
+# → 获得完整 root shell
+
+# 方式二：挂载特定目录修改文件
+docker run -v /etc/ssh:/hostssh 镜像 sed -i '...' /hostssh/sshd_config
+# → 修改任意系统配置文件
+
+# 方式三：挂载 /etc/shadow 读取密码哈希
+docker run -v /etc/shadow:/h 镜像 cat /h
+# → 获取所有用户密码哈希</code></pre>
+
+<div class="callout callout-danger">
+    <strong>安全启示：</strong>本次事故的恢复方案（Docker 提权修改 sshd_config）恰好证明了"Docker 组=root"这一安全事实。虽然这次我们用它来<strong>修复</strong>问题，但攻击者同样可以用它来<strong>入侵</strong>系统。后续 V2 版本必须解决此问题（如 Docker rootless 模式或 SSH ForceCommand 限制）。
+</div>
+
+<h3>4.2 私有镜像依赖</h3>
+
+<p>事故恢复过程中，Docker Hub 拉取 alpine 镜像超时（内网无法访问公网）。最终使用了内网 Harbor 仓库中的 nginx 镜像：</p>
+
+<pre><code>repo-test.thfund.work/thfund/harbor/release/basictech/nginx:1.15.12_v1.0.0</code></pre>
+
+<p>这意味着在 Skill 的部署流程中，<code>docker build</code> 拉取基础镜像（如 <code>node:18-alpine</code>、<code>python:3.11-slim</code>）时同样会遇到此问题。<strong>Skill 需要支持配置私有镜像仓库地址</strong>，或在服务器上预拉取所需基础镜像。</p>
+
+<h3>4.3 sshd 重启方式对比</h3>
+
+<table>
+    <tr>
+        <th>方式</th>
+        <th>命令</th>
+        <th>优点</th>
+        <th>缺点</th>
+    </tr>
+    <tr>
+        <td><code>systemctl restart sshd</code></td>
+        <td>标准方式</td>
+        <td>最规范</td>
+        <td>需要 systemctl 权限，会短暂断开所有连接</td>
+    </tr>
+    <tr>
+        <td><code>kill -HUP $(pidof sshd)</code></td>
+        <td>发送 SIGHUP</td>
+        <td>优雅重载，不断开当前连接</td>
+        <td>需要读取 PID</td>
+    </tr>
+    <tr>
+        <td><code>kill -9 $(pidof sshd)</code></td>
+        <td>强制杀死</td>
+        <td>—</td>
+        <td>危险！sshd 不会自动重启，导致完全失联</td>
+    </tr>
+</table>
+
+<h2>5. 经验教训</h2>
+
+<h3>5.1 自动化脚本的"破坏性"意识</h3>
+
+<div class="callout callout-warning">
+    <strong>教训一：自动化脚本是"双刃剑"</strong><br><br>
+    setup_server.sh 脚本在 30 秒内完成了 8 项配置，效率极高。但同样在 30 秒内切断了运维通道。自动化脚本的效率越高，破坏力也越大。执行前必须评估对现有系统的影响。
+</div>
+
+<p>具体问题：</p>
+<ul>
+    <li><code>AllowUsers deploy</code> 覆盖了已有用户列表，没有检查现有配置</li>
+    <li><code>PasswordAuthentication no</code> 全局禁用密码，没有考虑堡垒机的认证方式</li>
+    <li>脚本没有"干运行"（dry-run）模式预览将要做的修改</li>
+</ul>
+
+<h3>5.2 安全配置与可用性的平衡</h3>
+
+<p>SSH 安全基线配置（禁止密码、禁止 root、仅密钥认证）本身是正确的安全实践。但在企业环境中，必须考虑与现有运维体系（堡垒机、devsu 账号）的兼容性：</p>
+
+<table>
+    <tr>
+        <th>安全配置</th>
+        <th>安全收益</th>
+        <th>可用性风险</th>
+        <th>平衡方案</th>
+    </tr>
+    <tr>
+        <td><code>AllowUsers deploy</code></td>
+        <td>限制 SSH 登录范围</td>
+        <td>排除运维账号</td>
+        <td><code>AllowUsers deploy devsu</code></td>
+    </tr>
+    <tr>
+        <td><code>PasswordAuthentication no</code></td>
+        <td>防止密码暴力破解</td>
+        <td>堡垒机密码登录失效</td>
+        <td>devsu 配置密钥认证，或按用户区分</td>
+    </tr>
+    <tr>
+        <td><code>PermitRootLogin no</code></td>
+        <td>减少提权攻击面</td>
+        <td>减少恢复通道</td>
+        <td>保留但确保有其他 root 访问方式</td>
+    </tr>
+</table>
+
+<h3>5.3 应急恢复方案的重要性</h3>
+
+<div class="callout callout-success">
+    <strong>教训三：永远保留至少一个恢复通道</strong><br><br>
+    本次事故能够快速恢复，关键在于 deploy 账号的 SSH 密钥登录通道仍然可用。如果脚本同时禁用了 deploy 的 SSH 访问（或密钥配置失败），服务器将完全失联，只能通过物理控制台或云厂商 VNC 恢复。
+</div>
+
+<p>恢复通道优先级：</p>
+<ol>
+    <li><strong>deploy SSH 密钥登录</strong>（本次使用） → 通过 Docker 提权修改配置</li>
+    <li><strong>云控制台 VNC</strong>（未使用） → 直接 root 终端</li>
+    <li><strong>堡垒机控制台</strong>（不可用） → 被 AllowUsers 排除</li>
+    <li><strong>物理控制台</strong>（不适用） → 内网虚拟机</li>
+</ol>
+
+<h3>5.4 Docker 作为应急工具的双面性</h3>
+
+<p>本次事故中 Docker 既是问题的一部分（deploy 通过 docker 组获得 root 等效权限），也是解决方案（通过容器修改宿主文件恢复 SSH）。这再次说明：</p>
+<ul>
+    <li>Docker 组权限在生产环境中是一个严重的安全隐患</li>
+    <li>但在应急恢复场景中，它也是一个强大的工具</li>
+    <li>需要在安全性和可恢复性之间找到平衡点</li>
+</ul>
+
+<h2>6. 对 Skill 改进的指导建议</h2>
+
+<h3>6.1 setup_server.sh 脚本改进</h3>
+
+<pre><code># 改进一：增加 --keep-users 参数
+bash setup_server.sh --pubkey "..." --keep-users devsu,root
+
+# 脚本内部逻辑：
+# 读取 --keep-users 参数，拼接为 AllowUsers deploy devsu,root
+# 而非硬编码 AllowUsers deploy
+
+# 改进二：增加 dry-run 模式
+bash setup_server.sh --pubkey "..." --dry-run
+# 只输出将要执行的修改，不实际执行
+
+# 改进三：修改前检查现有配置
+# 读取当前 AllowUsers，追加 deploy 而非覆盖
+CURRENT_ALLOW=$(grep "^AllowUsers" /etc/ssh/sshd_config)
+if [ -n "$CURRENT_ALLOW" ]; then
+    sed -i "s/^AllowUsers.*/AllowUsers deploy $KEEP_USERS/" /etc/ssh/sshd_config
+else
+    echo "AllowUsers deploy $KEEP_USERS" >> /etc/ssh/sshd_config
+fi
+
+# 改进四：修改后自动验证
+# 修改 sshd_config 后，先用 sshd -t 验证语法
+# 然后用 kill -HUP 重载而非 systemctl restart（更安全）
+sshd -t && kill -HUP $(cat /run/sshd.pid)
+
+# 改进五：提供回滚命令
+echo "# 回滚命令：" >> /root/setup_rollback.sh
+echo "cp /etc/ssh/sshd_config.bak.* /etc/ssh/sshd_config" >> /root/setup_rollback.sh
+echo "kill -HUP \$(cat /run/sshd.pid)" >> /root/setup_rollback.sh</code></pre>
+
+<h3>6.2 增加用户访问兼容性检查</h3>
+
+<p>脚本执行前应检查并提示：</p>
+
+<pre><code># 检查当前有哪些用户可 SSH 登录
+echo "当前 SSH 可登录用户："
+grep "^AllowUsers" /etc/ssh/sshd_config || echo "（未限制，所有用户可登录）"
+
+# 检查堡垒机相关配置
+echo "当前密码认证状态："
+grep "^PasswordAuthentication" /etc/ssh/sshd_config || echo "（未配置，默认 yes）"
+
+echo ""
+echo "⚠️  即将执行以下变更："
+echo "  - AllowUsers 将设为：deploy ${KEEP_USERS}"
+echo "  - PasswordAuthentication 将设为：no"
+echo "  - 如果有用户通过密码登录，将无法登录"
+echo ""
+echo "确认继续？(yes/no)"
+read -r confirm
+[ "$confirm" = "yes" ] || exit 0</code></pre>
+
+<h3>6.3 配置备份与回滚机制</h3>
+
+<p>脚本已在修改前备份了 sshd_config，但应增加显式的回滚命令：</p>
+
+<pre><code># 脚本执行成功后输出：
+echo ""
+echo "=========================================="
+echo "  如需回滚 SSH 配置："
+echo "    cp /etc/ssh/sshd_config.bak.${TIMESTAMP} /etc/ssh/sshd_config"
+echo "    systemctl restart sshd"
+echo ""
+echo "  如需回滚 Docker 配置："
+echo "    cp /etc/docker/daemon.json.bak.${TIMESTAMP} /etc/docker/daemon.json"
+echo "    systemctl restart docker"
+echo "=========================================="</code></pre>
+
+<h3>6.4 整体改进建议汇总</h3>
+
+<table>
+    <tr>
+        <th>#</th>
+        <th>改进项</th>
+        <th>优先级</th>
+        <th>实施阶段</th>
+    </tr>
+    <tr>
+        <td>1</td>
+        <td>增加 <code>--keep-users</code> 参数保留现有 SSH 用户</td>
+        <td><span class="badge badge-danger">P0</span></td>
+        <td>立即修复</td>
+    </tr>
+    <tr>
+        <td>2</td>
+        <td>修改前检查现有 AllowUsers，追加而非覆盖</td>
+        <td><span class="badge badge-danger">P0</span></td>
+        <td>立即修复</td>
+    </tr>
+    <tr>
+        <td>3</td>
+        <td>增加 <code>--dry-run</code> 模式预览变更</td>
+        <td><span class="badge badge-warning">P1</span></td>
+        <td>下一版本</td>
+    </tr>
+    <tr>
+        <td>4</td>
+        <td>修改后用 <code>kill -HUP</code> 替代 <code>systemctl restart</code></td>
+        <td><span class="badge badge-warning">P1</span></td>
+        <td>下一版本</td>
+    </tr>
+    <tr>
+        <td>5</td>
+        <td>输出显式回滚命令</td>
+        <td><span class="badge badge-warning">P1</span></td>
+        <td>下一版本</td>
+    </tr>
+    <tr>
+        <td>6</td>
+        <td>支持私有镜像仓库配置</td>
+        <td><span class="badge badge-warning">P1</span></td>
+        <td>下一版本</td>
+    </tr>
+    <tr>
+        <td>7</td>
+        <td>增加配置变更确认交互</td>
+        <td><span class="badge badge-success">P2</span></td>
+        <td>后续优化</td>
+    </tr>
+    <tr>
+        <td>8</td>
+        <td>执行前自动检测堡垒机/运维用户并提示</td>
+        <td><span class="badge badge-success">P2</span></td>
+        <td>后续优化</td>
+    </tr>
+</table>
+
+<h2>7. 总结</h2>
+
+<div class="callout callout-info">
+    <p><strong>一句话总结：</strong>自动化脚本在提升效率的同时也可能快速破坏现有系统。执行前必须评估影响范围，保留恢复通道，并始终提供回滚方案。</p>
+</div>
+
+<p>本次事故虽然造成了一定的运维影响，但也验证了几个关键点：</p>
+<ol>
+    <li><strong>deploy 账号的 SSH 密钥登录是可靠的恢复通道</strong>——即使堡垒机失联，仍可通过密钥登录</li>
+    <li><strong>Docker 组权限确实等同于 root</strong>——这是安全隐患，但在应急时也是恢复工具</li>
+    <li><strong>配置备份机制发挥了作用</strong>——sshd_config 在修改前已自动备份</li>
+    <li><strong>私有镜像仓库是内网部署的必要条件</strong>——Docker Hub 在内网不可达</li>
+</ol>
+
+<p>这些经验将直接指导 setup_server.sh 脚本的下一版改进和 Skill 的部署流程优化。</p>
+
+<div class="footer">
+    <p>复盘文档生成时间：2026-07-01 | AI 应用发布能力部署方案 V3.0</p>
+</div>
+
+</body>
+</html>
