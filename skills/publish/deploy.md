@@ -1,6 +1,6 @@
 # 部署执行详细命令
 
-> 本文档定义 Deploy Executor 模块的 SSH 命令封装、文件传输、容器管理、网络初始化、Nginx 路由配置、配置验证和健康检查策略。Skill 通过 SSH 直连服务器，编排完整的部署流程。V4.1 新增自定义 Docker 网络、SCP + tee 配置写入和 5 步配置验证。
+> 本文档定义 Deploy Executor 模块的 SSH 命令封装、文件传输、容器管理、网络初始化、Nginx 路由配置、配置验证和健康检查策略。Skill 通过 SSH 直连服务器，编排完整的部署流程。V4.1 新增自定义 Docker 网络、SCP + tee 配置写入和 5 步配置验证。V5.0 新增容器安全限制（pids-limit、no-new-privileges、cap-drop ALL）和 Nginx 安全增强配置（HTTPS、访问认证、限流）。
 
 ---
 
@@ -165,6 +165,7 @@ $SSH "docker inspect publish-gateway --format '{{range \$k, \$v := .NetworkSetti
 ### 6.1 单容器应用
 
 V4.1 关键变更：使用 `--network publish-net`，不再映射端口，注入 `APP_PREFIX` 环境变量。
+V5.0 安全增强：增加 `--pids-limit`、`--security-opt no-new-privileges`、`--cap-drop ALL` 安全限制参数。
 
 ```bash
 $SSH "
@@ -175,6 +176,9 @@ $SSH "
     --memory=512m \
     --memory-swap=512m \
     --cpus=1.0 \
+    --pids-limit=100 \
+    --security-opt no-new-privileges \
+    --cap-drop ALL \
     --log-opt max-size=10m \
     --log-opt max-file=3 \
     -e PORT={inner_port} \
@@ -194,12 +198,33 @@ $SSH "
 | `--memory` | `512m` | 内存限制 |
 | `--memory-swap` | `512m` | 交换空间限制（等于内存限制 = 禁用 swap） |
 | `--cpus` | `1.0` | CPU 限制 |
+| `--pids-limit` | `100` | 容器内最大进程数限制，防止 fork 炸弹 |
+| `--security-opt` | `no-new-privileges` | 禁止容器内进程获取新权限 |
+| `--cap-drop` | `ALL` | 移除所有 Linux capabilities，最小权限原则 |
 | `--log-opt max-size` | `10m` | 单个日志文件最大 10MB |
 | `--log-opt max-file` | `3` | 最多保留 3 个日志文件 |
 | `-e PORT` | `{inner_port}` | 注入应用监听端口 |
 | `-e APP_PREFIX` | `/app/{app_id}` | 注入路径前缀 |
 
 > **V4.0 → V4.1 变更**：移除 `-p 127.0.0.1:{assigned_port}:{inner_port}`，改为 `--network publish-net`。容器间通信通过容器名 DNS 解析，不再需要端口映射。
+>
+> **V5.0 安全增强**：新增 `--pids-limit=100`（限制容器内进程数，防止 fork bomb）、`--security-opt no-new-privileges`（禁止 setuid 提权）、`--cap-drop ALL`（移除所有 Linux capabilities）。对于需要特定 capability 的应用（如绑定 1024 以下端口），可按需添加 `--cap-add NET_BIND_SERVICE`。如需进一步加固，可添加 `--read-only --tmpfs /tmp`（只读根文件系统 + 临时文件系统），但部分写入本地文件的应用可能不兼容。
+
+#### 6.1.1 容器安全限制说明
+
+容器启动命令中包含以下安全加固参数：
+
+| 安全参数 | 值 | 作用说明 |
+|---------|-----|----------|
+| `--pids-limit` | `100` | 限制容器内最大进程数为 100，防止恶意进程通过 fork 炸弹耗尽宿主机资源 |
+| `--security-opt no-new-privileges` | - | 禁止容器内进程通过 setuid/setgid 获取新权限，防止提权攻击 |
+| `--cap-drop ALL` | `ALL` | 移除所有 Linux capabilities（如 CAP_NET_ADMIN、CAP_SYS_ADMIN 等），容器仅保留运行所需的最小权限 |
+| `--memory` / `--memory-swap` | `512m` / `512m` | 限制容器内存使用量和 swap 使用量（两者相等等于禁用 swap），防止单个容器耗尽宿主机内存 |
+| `--cpus` | `1.0` | 限制容器最大可用 CPU 核心数，防止单个容器抢占全部 CPU 资源 |
+| `--log-opt max-size` / `max-file` | `10m` / `3` | 限制单个日志文件最大 10MB、最多保留 3 个文件，防止日志撑满磁盘 |
+| `--restart unless-stopped` | - | 容器异常退出时自动重启，除非手动停止 |
+
+> **安全设计原则**：默认采用最小权限策略——移除所有 capabilities、禁止提权、限制资源。如应用需要特定 capability（如绑定低于 1024 的端口），通过 `--cap-add` 单独添加所需权限。
 
 ### 6.2 docker compose 多容器应用
 
@@ -232,6 +257,11 @@ services:
         limits:
           memory: 512M
           cpus: "1.0"
+    pids_limit: 100
+    security_opt:
+      - no-new-privileges
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -239,7 +269,7 @@ services:
         max-file: "3"
 
   db:
-    image: repo-test.thfund.work/thfund/harbor/release/basictech/postgres:16-alpine
+    image: {registry}/postgres:16-alpine
     networks:
       - publish-net
     environment:
@@ -270,6 +300,8 @@ volumes:
 - `APP_PREFIX` 注入路径前缀环境变量
 - 数据库使用健康检查，确保 `app` 容器在数据库就绪后才启动
 - 数据卷 `db_data` 持久化数据库数据
+- V5.0 安全增强：`app` 容器增加 `pids_limit`、`security_opt`、`cap_drop` 安全限制（同 `docker run`）
+- **安全加固**：应用容器配置 `pids_limit`、`security_opt: no-new-privileges`、`cap_drop: ALL`（与单容器模式一致）
 
 ---
 
@@ -429,6 +461,79 @@ $SSH "docker exec publish-gateway cat /usr/local/nginx/conf.d/publish_apps.conf"
 # 查看 Nginx 完整生效配置
 $SSH "docker exec publish-gateway nginx -T 2>&1 | grep -A 15 'publish_apps'"
 ```
+
+### 7.7 Nginx 安全增强配置（V5.0 新增，可选）
+
+以下安全增强配置均为可选项，按需启用。默认部署不包含这些配置。
+
+#### a) HTTPS 支持（可选）
+
+如需 HTTPS，在 Nginx 网关配置中增加 SSL server 块：
+
+```nginx
+# HTTPS 配置（需域名和证书）
+server {
+    listen 443 ssl;
+    server_name your-domain.com;
+    
+    ssl_certificate /etc/nginx/ssl/cert.pem;
+    ssl_certificate_key /etc/nginx/ssl/key.pem;
+    
+    # ... 其他配置同 HTTP
+}
+```
+
+证书获取方式：
+- Let's Encrypt（免费）：`certbot certonly --standalone -d your-domain.com`
+- 自签名（测试用）：`openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes`
+
+> **注意**：使用 HTTPS 时，需将证书文件挂载到 `publish-gateway` 容器中，并在启动网关时映射 443 端口。
+
+#### b) 访问认证（可选）
+
+如需为应用添加访问认证（Basic Auth）：
+
+```nginx
+location /app/{app_id}/ {
+    auth_basic "Restricted";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+    proxy_pass http://{app_id}:{inner_port}/;
+    # ... 其他 proxy 配置
+}
+```
+
+生成密码文件：
+
+```bash
+htpasswd -c /etc/nginx/.htpasswd username
+```
+
+> **注意**：`.htpasswd` 文件需挂载到 `publish-gateway` 容器中。可使用 `docker cp` 或 bind mount 方式挂载。
+
+#### c) 限流配置
+
+在 Nginx 网关的主配置（`nginx.conf` 的 `http` 块）中增加限流区域定义：
+
+```nginx
+limit_req_zone $binary_remote_addr zone=publish:10m rate=10r/s;
+```
+
+在应用的 location 中使用限流：
+
+```nginx
+location /app/{app_id}/ {
+    limit_req zone=publish burst=20 nodelay;
+    proxy_pass http://{app_id}:{inner_port}/;
+    # ... 其他 proxy 配置
+}
+```
+
+**限流参数说明：**
+- `rate=10r/s`：每秒最多 10 个请求
+- `burst=20`：允许突发 20 个请求排队
+- `nodelay`：突发请求立即处理（不延迟）
+
+> **注意**：限流区域定义需放在 `nginx.conf` 的 `http` 块中（而非 `conf.d/` 下的应用配置文件），修改后需重载 Nginx。
 
 ---
 
@@ -692,7 +797,7 @@ $SSH "docker exec publish-gateway cat /usr/local/nginx/conf.d/publish_apps.conf"
 
 ## 11. 重新部署流程（覆盖式更新）
 
-当用户对已部署的项目再次执行 `/publish` 时，采用覆盖式更新。V4.1 中容器名不变，Nginx 路由无需修改（proxy_pass 通过容器名自动解析到新容器）。
+当用户对已部署的项目再次执行 `/publish` 时，采用覆盖式更新。V4.1 中容器名不变，Nginx 路由无需修改（proxy_pass 通过容器名自动解析到新容器）。V5.0 新增容器安全限制参数（--pids-limit、--security-opt、--cap-drop）。
 
 ```
 重新部署流程：
@@ -727,6 +832,9 @@ $SSH "
     --network publish-net \
     --restart unless-stopped \
     --memory=512m --memory-swap=512m --cpus=1.0 \
+    --pids-limit=100 \
+    --security-opt no-new-privileges \
+    --cap-drop ALL \
     --log-opt max-size=10m --log-opt max-file=3 \
     -e PORT={inner_port} \
     -e APP_PREFIX=/app/{app_id} \

@@ -1,1 +1,12 @@
-.qoder/
+# 工具级本地配置（不纳入版本控制）
+.claude/
+
+# 部署过程产物
+.publish_backup/
+*.tar.gz
+*.log
+
+# 真正敏感的服务器凭据（模板见 skills/publish/config/*.example）
+skills/publish/config/deploy_key
+skills/publish/config/known_hosts
+skills/publish/config/server.json

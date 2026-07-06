@@ -1,0 +1,2 @@
+# 此文件为模板。实际使用时，通过 ssh-keyscan 获取服务器主机公钥：
+# ssh-keyscan -t ed25519 <your-server-ip> > ~/.publish/known_hosts

@@ -1,0 +1,7 @@
+# SSH 密钥和敏感配置（用户自行配置，不纳入版本控制）
+config/deploy_key
+config/known_hosts
+config/server.json
+
+# 部署过程产物
+.publish_backup/

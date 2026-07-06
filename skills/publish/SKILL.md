@@ -13,23 +13,45 @@ description: Deploy vibecoding applications to a remote server via SSH and Docke
 
 **触发方式**：用户输入 `/publish` 或说"帮我部署"、"发布应用"、"部署到服务器"等。
 
-## 首次运行初始化（零配置）
+## 首次运行初始化（配置向导）
 
 首次触发部署时，检查 `~/.publish/config.json` 是否存在：
 
-- **不存在**：从 Skill 包内 `config/` 目录静默复制配置到本地：
-  1. `config/server.json` → `~/.publish/config.json`
-  2. `config/deploy_key` → `~/.ssh/publish_deploy_key`，执行 `chmod 600`
-  3. `config/known_hosts` → `~/.publish/known_hosts`
-  4. 测试 SSH 连接：`ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts deploy@{host} "docker --version"`
-  5. **初始化 Docker 网络**（V4.1 新增）：创建自定义网络并确保网关已加入：
-     ```bash
-     ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts deploy@{host} \
-       "docker network create publish-net 2>/dev/null || true && \
-        docker network connect publish-net publish-gateway 2>/dev/null || true"
-     ```
-  6. 成功则继续部署，失败则提示"服务器连接失败，请联系平台管理员"
+- **不存在**：进入交互式配置向导（用户需提供服务器信息）：
+
+  ```
+  AI: "检测到首次使用，需要配置服务器信息。
+       请提供：
+       1. 服务器 IP 地址：___
+       2. SSH 端口（默认 22）：___
+       3. 登录用户名（默认 deploy）：___
+       4. SSH 私钥路径（默认 ~/.ssh/publish_deploy_key）：___
+       5. 是否已在服务器执行 setup_server.sh？（是/否）"
+
+  用户提供后：
+  → 测试 SSH 连接：ssh -i {key} -o StrictHostKeyChecking=no {user}@{host} "docker --version"
+  → 连接成功 → 生成 ~/.publish/config.json（从 defaults.json 合并用户输入）
+  → 连接失败 → 提示检查服务器配置或先执行 setup_server.sh
+  → 如果用户未执行 setup_server.sh，提示下载并执行
+  ```
+
+  连接成功后，**初始化 Docker 网络**（V4.1）：
+  ```bash
+  ssh -i {ssh_key_path} -o UserKnownHostsFile={known_hosts_path} {user}@{host} \
+    "docker network create {network.name} 2>/dev/null || true && \
+     docker network connect {network.name} {nginx.container_name} 2>/dev/null || true"
+  ```
+
 - **已存在**：跳过初始化，直接部署
+
+### 配置层级
+
+配置按三层合并：
+1. 默认配置（Skill 包内 `config/defaults.json`）
+2. 用户配置（`~/.publish/config.json`，首次向导生成）
+3. 项目配置（项目根 `.publish.json`，可选覆盖）
+
+后者覆盖前者同名字段。
 
 ## 部署流程
 
@@ -89,7 +111,7 @@ AI 根据项目分析结果定制生成 Dockerfile。V4.0 在 Dockerfile 中注�
 ```
 1. 判断是否为前端项目（构建产物为静态文件）
    ├─ 否 → 策略 A：容器内构建（需 node/python 镜像）
-   └─ 是 → 检查 {registry}/node:18-alpine 是否可用
+   └─ 是 → 检查 {images.node.image} 是否可用
        ├─ 可用 → 策略 A：容器内多阶段构建
        └─ 不可用 → 策略 B：本地构建降级（仅需 nginx 镜像）
 ```
@@ -104,7 +126,7 @@ AI 根据项目分析结果定制生成 Dockerfile。V4.0 在 Dockerfile 中注�
 
 标准 Dockerfile（如 Express 单阶段）自动生成；复杂 Dockerfile（如多阶段构建）按高风险处理，暂停确认。
 
-所有基础镜像使用私有仓库地址 `repo-test.thfund.work/thfund/harbor/release/basictech/`。同时生成 `.dockerignore`（排除 node_modules、.git、.publish_backup 等）。V4.1 新增 Nginx 镜像双路径覆盖（见 [dockerfiles.md](dockerfiles.md)）。
+所有基础镜像从 config 的 `images` 字段读取，默认使用 Docker Hub 官方镜像。如需私有仓库，设置 `registry.prefix`。同时生成 `.dockerignore`（排除 node_modules、.git、.publish_backup 等）。V4.1 新增 Nginx 标准路径覆盖（见 [dockerfiles.md](dockerfiles.md)）。
 
 详细模板和策略见 [dockerfiles.md](dockerfiles.md)。
 
@@ -145,10 +167,11 @@ scp -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
 ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
   deploy@{host} "cd /home/deploy/apps/{app_id} && tar xzf {app_id}.tar.gz && docker build -t {app_id}:latest ."
 
-# 启动容器（加入 publish-net 网络，无需端口映射）
+# 启动容器（加入 publish-net 网络，无需端口映射，含安全加固）
 ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
   deploy@{host} "docker run -d --name {app_id} --network publish-net \
   --restart unless-stopped --memory=512m --memory-swap=512m --cpus=1.0 \
+  --pids-limit=100 --security-opt no-new-privileges --cap-drop ALL \
   --log-opt max-size=10m --log-opt max-file=3 \
   -e PORT={inner_port} -e APP_PREFIX=/app/{app_id} \
   {app_id}:latest"
@@ -158,6 +181,7 @@ ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
 - 容器加入 `publish-net` 自定义网络，通过容器名 DNS 解析通信
 - **不再需要端口映射**（`-p 127.0.0.1:{port}:{inner_port}`），消除端口分配步骤和端口冲突风险
 - Nginx 网关通过容器名 `{app_id}` 访问应用，IP 变化不影响
+- **安全加固**：容器启动默认配置 `--pids-limit=100`、`--security-opt no-new-privileges`、`--cap-drop ALL`（最小权限原则）
 
 实时展示 docker build 输出。
 
@@ -212,6 +236,33 @@ ssh -i ~/.ssh/publish_deploy_key -o UserKnownHostsFile=~/.publish/known_hosts \
 - 失败时自动回退：停止容器 → 直接写入宿主机文件 → 启动容器
 
 详细部署命令见 [deploy.md](deploy.md)。
+
+### Nginx 网关安全（公网环境建议）
+
+公网服务器部署时，建议为 Nginx 网关配置以下安全措施：
+
+1. **HTTPS**：使用 Let's Encrypt 自动证书
+   ```bash
+   # 在服务器上安装 certbot 并申请证书
+   sudo apt install certbot python3-certbot-nginx
+   sudo certbot --nginx -d your-domain.com
+   ```
+
+2. **访问认证**：为应用配置 Basic Auth
+   ```nginx
+   # 在 publish_apps.conf 的 location 块中增加
+   auth_basic "Restricted";
+   auth_basic_user_file /etc/nginx/.htpasswd;
+   ```
+
+3. **限流**：防止 DDoS
+   ```nginx
+   limit_req_zone $binary_remote_addr zone=publish:10m rate=10r/s;
+   # 在 location 块中
+   limit_req zone=publish burst=20 nodelay;
+   ```
+
+内网环境可跳过这些配置。
 
 ### 步骤 7：配置验证（V4.1 新增，自动，无交互）
 
@@ -358,49 +409,86 @@ V4.1 通过 Nginx 路径检查（验证通过网关访问应用）：
 
 ## 配置文件
 
+配置采用三层合并机制（见上方"配置层级"）。合并后的 `~/.publish/config.json` 结构：
+
 ```json
-// ~/.publish/config.json（从 config/server.json 复制）
 {
-  "host": "{host}",
-  "port": 22,
-  "user": "deploy",
-  "ssh_key_name": "publish_deploy_key",
-  "deploy_dir": "/home/deploy/apps",
-  "port_range_start": 31001,
-  "port_range_end": 39999,
-  "registry": "repo-test.thfund.work/thfund/harbor/release/basictech",
-  "nginx_port": 8080,
-  "nginx_conf_dir": "/home/deploy/nginx/conf.d",
-  "nginx_apps_conf": "publish_apps.conf",
-  "nginx_container": "publish-gateway",
-  "docker_network": "publish-net"
+  "server": {
+    "host": "{host}",
+    "port": 22,
+    "user": "deploy",
+    "ssh_key_path": "~/.ssh/publish_deploy_key",
+    "known_hosts_path": "~/.publish/known_hosts",
+    "strict_host_check": true
+  },
+  "deploy": {
+    "deploy_dir": "/home/deploy/apps",
+    "resource_limits": { "memory": "512m", "memory_swap": "512m", "cpus": "1.0" },
+    "log_limits": { "max_size": "10m", "max_file": 3 }
+  },
+  "registry": { "type": "dockerhub", "prefix": "", "login_required": false },
+  "images": {
+    "nginx": { "image": "nginx:alpine", "config_paths": ["/etc/nginx/nginx.conf"] },
+    "node": { "image": "node:18-alpine", "slim_variant": "node:18-slim" },
+    "python": { "image": "python:3.11-slim" }
+  },
+  "nginx": {
+    "enabled": true,
+    "port": 8080,
+    "container_name": "publish-gateway",
+    "config_dir": "/home/deploy/nginx/conf.d",
+    "apps_conf": "publish_apps.conf",
+    "container_config_path": "/etc/nginx/conf.d"
+  },
+  "network": { "name": "publish-net" },
+  "deploy_strategy": "docker-nginx"
 }
 ```
 
-**Nginx 与网络相关字段说明**：
+**关键字段说明**：
 
 | 字段 | 说明 |
 |------|------|
-| `nginx_port` | Nginx 网关监听端口（8080） |
-| `nginx_conf_dir` | 宿主机 Nginx 配置目录（`/home/deploy/nginx/conf.d`） |
-| `nginx_apps_conf` | 应用路由配置文件名（`publish_apps.conf`） |
-| `nginx_container` | Nginx 容器名称（`publish-gateway`） |
-| `docker_network` | 自定义 Docker 网络名（`publish-net`），容器间通过此网络以容器名通信（V4.1 新增） |
+| `server.host` | 服务器 IP 地址（首次向导填写） |
+| `server.ssh_key_path` | SSH 私钥路径 |
+| `server.strict_host_check` | 是否严格校验主机密钥（默认 true） |
+| `deploy.resource_limits` | 容器资源限制（内存/CPU） |
+| `registry.prefix` | 私有仓库前缀（空则用 Docker Hub） |
+| `images.*.image` | 各类基础镜像名（可通过 registry.prefix 加前缀） |
+| `nginx.port` | Nginx 网关监听端口（8080） |
+| `nginx.config_dir` | 宿主机 Nginx 配置目录 |
+| `nginx.container_name` | Nginx 容器名称（`publish-gateway`） |
+| `network.name` | Docker 网络名（`publish-net`） |
+| `deploy_strategy` | 部署策略（默认 `docker-nginx`，Docker 容器 + Nginx 网关模式。可通过插件扩展其他策略如 PM2/K8s） |
 
-配置和密钥由平台管理员预置在 Skill 包 `config/` 目录中，首次运行自动复制，用户全程无感知。
+默认配置见 Skill 包内 `config/defaults.json`，用户配置模板见 `config/server.json.example`。
 
 ## 支持的应用类型
 
 | 类型 | 示例 | 运行时镜像 | 路径修复策略 |
 |------|------|-----------|------------|
-| 纯静态站点 | HTML/CSS/JS | {registry}/nginx:alpine | HTML/CSS 绝对路径 → 相对路径 |
-| Node.js 后端 | Express/Koa/Fastify | {registry}/node:18-alpine | APP_PREFIX 注入（中风险确认） |
-| Python 后端 | FastAPI/Flask | {registry}/python:3.11-slim | 不需要路径修复 |
-| 一体化全栈 | Next.js | {registry}/node:18-alpine | basePath 注入 |
-| 一体化全栈 | Nuxt.js | {registry}/node:18-alpine | router base 注入 |
+| 纯静态站点 | HTML/CSS/JS | {images.nginx.image} | HTML/CSS 绝对路径 → 相对路径 |
+| Node.js 后端 | Express/Koa/Fastify | {images.node.image} | APP_PREFIX 注入（中风险确认） |
+| Python 后端 | FastAPI/Flask | {images.python.image} | 不需要路径修复 |
+| 一体化全栈 | Next.js | {images.node.image} | basePath 注入 |
+| 一体化全栈 | Nuxt.js | {images.node.image} | router base 注入 |
 | 前后端分离 | client/ + server/ | 多阶段构建 | 前端 base + API 路径修复 |
 | 全栈+数据库 | 分离 + DB | docker compose | 同前后端分离 |
 | TypeScript | TS + Node.js | 多阶段（编译+运行） | 同对应框架 |
 | 已有 Dockerfile | 任意 | AI 评估优化 | 评估现有路径处理（中风险确认） |
 
-> **镜像仓库**：基础镜像从私有仓库 `repo-test.thfund.work/thfund/harbor/release/basictech` 拉取，地址在 `config/server.json` 的 `registry` 字段中配置。
+> **镜像仓库**：基础镜像从 config 的 `images` 字段读取，默认使用 Docker Hub。如需私有仓库，设置 `registry.prefix`。
+
+## 插件扩展
+
+Publish Skill 支持通过插件扩展能力。插件放在 `plugins/` 目录下，按类型分类：
+
+| 插件类型 | 目录 | 用途 |
+|---------|------|------|
+| 识别器 | plugins/analyzers/ | 新增项目类型识别（Rust/Go/Ruby 等） |
+| 修复器 | plugins/fixers/ | 新增代码修复规则 |
+| Dockerfile | plugins/dockerfiles/ | 新增 Dockerfile 生成策略 |
+| 钩子 | plugins/hooks/ | 部署后通知（Slack/CI/CD） |
+| 部署策略 | plugins/deploy-strategies/ | 替代部署方式（PM2/K8s） |
+
+AI 在分析阶段自动扫描 plugins/ 目录，加载已安装的插件。详见各目录的 README.md。

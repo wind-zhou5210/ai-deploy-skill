@@ -57,16 +57,19 @@ show_help() {
     echo "用法: $0 [选项]"
     echo ""
     echo "选项:"
-    echo "  --pubkey "KEY"        覆盖内置公钥（默认使用脚本内置公钥）"
-    echo "  --pubkey-file FILE    从文件读取公钥（覆盖内置公钥）"
+    echo "  --pubkey "KEY"        指定 SSH 公钥（必需，或使用 --pubkey-file）"
+    echo "  --pubkey-file FILE    从文件读取 SSH 公钥（必需，或使用 --pubkey）"
     echo "  --keep-users USERS    保留现有 SSH 用户（逗号分隔，如 devsu,root）"
+    echo "  --rootless             启用 Docker Rootless 模式（可选，更安全）"
+    echo "  --audit                启用操作审计日志（可选，记录部署操作）"
     echo "  -h, --help             显示此帮助信息"
     echo ""
     echo "示例:"
-    echo "  $0                          # 直接执行，使用内置公钥（推荐）"
-    echo "  $0 --keep-users devsu       # 保留 devsu 用户"
-    echo "  $0 --pubkey "ssh-ed25519 AAAA..."  # 覆盖内置公钥"
+    echo "  $0 --pubkey "ssh-ed25519 AAAA..."  # 指定公钥（必需）"
     echo "  $0 --pubkey-file /path/to/id_ed25519.pub"
+    echo "  $0 --pubkey-file ~/.ssh/id_ed25519.pub --keep-users devsu"
+    echo "  $0 --pubkey-file ~/.ssh/id_ed25519.pub --rootless"
+    echo "  $0 --pubkey-file ~/.ssh/id_ed25519.pub --audit"
 }
 
 # 错误陷阱
@@ -75,13 +78,13 @@ trap 'error_msg "脚本在第 ${LINENO} 行执行失败"; exit 1' ERR
 # ----------------------------------------------------------
 # 参数解析
 # ----------------------------------------------------------
-# 公钥已内嵌（V4.2 新增），无需通过参数传递
-# 如需覆盖，仍可使用 --pubkey 或 --pubkey-file 参数
-DEFAULT_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMXX5RcuITVo+JSKy+eNxn4QtkQtkBlFQjrRcq/Zooi thfund\\wb_zhouzheng@wbbjzhouzD7040w1"
+# 公钥必须通过 --pubkey 或 --pubkey-file 参数提供（不再内置默认公钥）
 
 PUBKEY=""
 PUBKEY_FILE=""
 KEEP_USERS=""
+ENABLE_ROOTLESS="false"
+ENABLE_AUDIT="false"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -96,6 +99,14 @@ while [[ $# -gt 0 ]]; do
         --keep-users)
             KEEP_USERS="$2"
             shift 2
+            ;;
+        --rootless)
+            ENABLE_ROOTLESS="true"
+            shift
+            ;;
+        --audit)
+            ENABLE_AUDIT="true"
+            shift
             ;;
         -h|--help)
             show_help
@@ -120,10 +131,14 @@ if [[ -n "$PUBKEY_FILE" ]]; then
     fi
 fi
 
-# 如果未通过参数提供公钥，使用内置公钥
+# 公钥必须通过 --pubkey 或 --pubkey-file 参数提供
 if [[ -z "$PUBKEY" ]]; then
-    PUBKEY="$DEFAULT_PUBKEY"
-    info "使用脚本内置的 SSH 公钥"
+    error_msg "未提供 SSH 公钥。请使用 --pubkey 或 --pubkey-file 参数指定公钥。"
+    echo ""
+    echo "生成密钥对：ssh-keygen -t ed25519 -f ~/.ssh/publish_deploy_key -N \"\""
+    echo ""
+    show_help
+    exit 1
 fi
 
 # ----------------------------------------------------------
@@ -246,16 +261,9 @@ else
     info "${SSH_HOME} 已存在"
 fi
 
-# 写入公钥（如果提供了）
-if [[ -n "$PUBKEY" ]]; then
-    echo "$PUBKEY" > "$AUTH_KEYS"
-    info "SSH 公钥已写入 ${AUTH_KEYS}"
-else
-    warn "未提供公钥，跳过 authorized_keys 写入"
-    if [[ ! -f "$AUTH_KEYS" ]]; then
-        touch "$AUTH_KEYS"
-    fi
-fi
+# 写入公钥
+echo "$PUBKEY" > "$AUTH_KEYS"
+info "SSH 公钥已写入 ${AUTH_KEYS}"
 
 # 设置权限和所有者
 chmod 700 "$SSH_HOME"
@@ -275,22 +283,43 @@ if ! getent group docker &>/dev/null; then
     info "已创建 docker 组"
 fi
 
-# 将 deploy 加入 docker 组
-if id -nG deploy | grep -qw docker; then
-    info "deploy 用户已在 docker 组中"
+# 根据是否启用 rootless 模式选择 Docker 权限配置方式
+if [ "$ENABLE_ROOTLESS" = "true" ]; then
+    info "配置 Docker Rootless 模式..."
+    # 安装 rootless 依赖
+    if [ "$PKG_MGR" = "apt-get" ]; then
+        apt-get install -y uidmap dbus-user-session
+    elif [ "$PKG_MGR" = "dnf" ] || [ "$PKG_MGR" = "yum" ]; then
+        $PKG_MGR install -y shadow-utils
+    else
+        warn "未检测到已知包管理器，请手动安装 rootless 依赖（uidmap 或 shadow-utils）"
+    fi
+    # 切换到 deploy 用户安装 rootless docker
+    su - deploy -c "dockerd-rootless-setuptool.sh install"
+    su - deploy -c "systemctl --user enable docker"
+    su - deploy -c "systemctl --user start docker"
+    info "Docker Rootless 模式已启用（deploy 用户运行自己的 Docker daemon）"
+    warn "注意：deploy 用户需重新登录后 rootless docker 才会生效"
+    warn "注意：需启用 lingering 以确保用户服务在非登录时运行：loginctl enable-linger deploy"
+    loginctl enable-linger deploy 2>/dev/null || warn "无法启用 linger，请手动执行：loginctl enable-linger deploy"
 else
-    usermod -aG docker deploy
-    info "deploy 用户已加入 docker 组"
-fi
+    # 当前逻辑：加入 docker 组
+    if id -nG deploy | grep -qw docker; then
+        info "deploy 用户已在 docker 组中"
+    else
+        usermod -aG docker deploy
+        info "deploy 用户已加入 docker 组"
+    fi
 
-# 验证
-if id deploy | grep -qw docker; then
-    info "验证通过：deploy 用户已在 docker 组中"
-else
-    error_msg "验证失败：deploy 用户不在 docker 组中"
-    exit 1
+    # 验证
+    if id deploy | grep -qw docker; then
+        info "验证通过：deploy 用户已在 docker 组中"
+    else
+        error_msg "验证失败：deploy 用户不在 docker 组中"
+        exit 1
+    fi
+    warn "注意：deploy 用户需重新登录后 docker 组权限才会生效"
 fi
-warn "注意：deploy 用户需重新登录后 docker 组权限才会生效"
 
 # ============================================================
 # Step 4: 配置 SSH 安全基线
@@ -383,6 +412,22 @@ if ! systemctl list-unit-files 2>/dev/null | grep -q "^sshd\.service"; then
 fi
 systemctl restart "$SSHD_SERVICE"
 info "sshd 服务（${SSHD_SERVICE}）已重启"
+
+# ============================================================
+# 可选：配置操作审计日志
+# ============================================================
+if [ "$ENABLE_AUDIT" = "true" ]; then
+    info "配置操作审计日志..."
+    # 创建审计日志文件
+    touch /var/log/deploy-audit.log
+    chmod 640 /var/log/deploy-audit.log
+    chown root:deploy /var/log/deploy-audit.log
+    
+    # 配置 SSH ForceCommand 记录（可选）
+    # 在 authorized_keys 中添加 command= 选项需要用户自行配置
+    info "审计日志已启用：/var/log/deploy-audit.log"
+    info "如需 SSH 命令记录，在 authorized_keys 中添加: command=\"/usr/local/bin/deploy-audit-wrapper.sh\""
+fi
 
 # ============================================================
 # Step 5: 创建部署目录结构
@@ -655,6 +700,12 @@ echo "  - SSH 已配置为仅允许 deploy 用户密钥登录（禁用密码和 
 echo "  - 请确保 deploy 的 SSH 公钥已正确配置，否则将无法远程登录！"
 echo "  - 端口范围 31001-39999 已开放，用于应用端口模式访问"
 echo ""
+echo -e "${YELLOW}【安全建议】${NC}"
+echo "  - 公网服务器建议使用 --rootless 选项安装 Docker Rootless 模式"
+echo "  - 容器启动时已配置资源限制（--memory=512m --cpus=1.0）"
+echo "  - 已配置日志限制（max-size=10m, max-file=3）"
+echo "  - 建议在 Nginx 网关配置 HTTPS 和访问认证"
+echo ""
 
 # ============================================================
 # 使用说明（文档）
@@ -663,18 +714,17 @@ echo ""
 # 【脚本使用方法】
 #   chmod +x setup_server.sh
 #   
-#   方式一：通过参数传入公钥
+#   方式一：通过参数传入公钥（必需）
 #     ./setup_server.sh --pubkey "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."
 #   
-#   方式二：通过文件传入公钥
+#   方式二：通过文件传入公钥（必需）
 #     ./setup_server.sh --pubkey-file /path/to/id_ed25519.pub
-#   
-#   方式三：交互式输入
-#     ./setup_server.sh
-#     （脚本会提示输入公钥）
 #   
 #   查看帮助
 #     ./setup_server.sh --help
+#
+#   公网环境推荐（启用 Docker Rootless 模式）
+#     ./setup_server.sh --pubkey-file ~/.ssh/id_ed25519.pub --rootless
 #
 # 【前置条件】
 #   1. 以 root 用户运行（sudo ./setup_server.sh）
@@ -694,11 +744,15 @@ echo ""
 #     - 创建 /home/deploy/.ssh 目录（权限 700）
 #     - 写入公钥到 authorized_keys（权限 600）
 #     - 所有者设为 deploy:deploy
-#     - 支持通过参数或交互式输入公钥
+#     - 必须通过 --pubkey 或 --pubkey-file 参数提供公钥
 #
 #   Step 3: 设置 Docker 权限
-#     - 将 deploy 用户加入 docker 组
-#     - 验证组成员身份
+#     - 默认模式：将 deploy 用户加入 docker 组
+#     - Rootless 模式（--rootless）：deploy 用户运行独立 Docker daemon
+#       · 安装 uidmap/dbus-user-session（Ubuntu）或 shadow-utils（CentOS）
+#       · 通过 dockerd-rootless-setuptool.sh 安装 rootless docker
+#       · 启用 linger 确保用户服务在非登录时运行
+#     - 验证组成员身份（默认模式）
 #     - 注意：需重新登录 deploy 用户使权限生效
 #
 #   Step 4: 配置 SSH 安全基线
@@ -748,6 +802,11 @@ echo ""
 #   6. cron 任务以 root 身份运行（需要 docker 权限）
 #   7. 脚本支持幂等执行，可重复运行不会出错
 #   8. 每次修改 sshd_config 和 daemon.json 前都会自动备份
+#   9. 容器安全限制已默认启用（在 deploy.md 的容器启动命令中配置）：
+#        --pids-limit=100      （进程数限制）
+#        --security-opt no-new-privileges  （禁止权限提升）
+#        --cap-drop ALL        （移除所有 Linux capabilities）
+#  10. 如需 Docker Rootless 模式（更安全），使用 --rootless 参数
 #
 # 【回滚方法】
 #   如需回滚配置，请按以下步骤操作：

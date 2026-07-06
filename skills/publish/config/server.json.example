@@ -1,0 +1,34 @@
+{
+  "server": {
+    "host": "<your-server-ip>",
+    "port": 22,
+    "user": "deploy",
+    "ssh_key_path": "~/.ssh/publish_deploy_key",
+    "known_hosts_path": "~/.publish/known_hosts",
+    "strict_host_check": true
+  },
+  "deploy": {
+    "deploy_dir": "/home/deploy/apps",
+    "resource_limits": { "memory": "512m", "memory_swap": "512m", "cpus": "1.0" },
+    "log_limits": { "max_size": "10m", "max_file": 3 }
+  },
+  "registry": {
+    "type": "dockerhub",
+    "prefix": "",
+    "login_required": false
+  },
+  "images": {
+    "nginx": { "image": "nginx:alpine", "config_paths": ["/etc/nginx/nginx.conf"] },
+    "node": { "image": "node:18-alpine" },
+    "python": { "image": "python:3.11-slim" }
+  },
+  "nginx": {
+    "enabled": true,
+    "port": 8080,
+    "container_name": "publish-gateway",
+    "config_dir": "/home/deploy/nginx/conf.d",
+    "apps_conf": "publish_apps.conf",
+    "container_config_path": "/etc/nginx/conf.d"
+  },
+  "network": { "name": "publish-net" }
+}

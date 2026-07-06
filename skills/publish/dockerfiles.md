@@ -4,6 +4,8 @@
 
 ---
 
+> **镜像配置**：所有基础镜像从配置文件的 `images` 字段读取。默认使用 Docker Hub 官方镜像。如需使用私有仓库，在 config 中设置 `registry.prefix` 为仓库地址（如 `repo.example.com/library`），镜像引用将自动加上前缀。
+
 ## 0. 构建策略选择（V4.2 新增）
 
 AI 在生成 Dockerfile 前，先确定构建策略。核心原则：**优先容器内构建，镜像不可用时自动降级为本地构建**。
@@ -21,7 +23,7 @@ AI 在生成 Dockerfile 前，先确定构建策略。核心原则：**优先容
     └─ 是（前端框架/前后端分离的前端部分）
         │
         ▼
-    检查 {registry}/node:18-alpine 是否可用？
+    检查 {images.node.image} 是否可用？
         │
         ├─ 可用 → 策略 A：容器内多阶段构建（当前方案，镜像质量更高）
         │
@@ -38,7 +40,7 @@ AI 在生成 Dockerfile 后，通过 SSH 检查镜像是否存在于私有仓库
 
 ```bash
 # 检查镜像是否可拉取（不实际下载，仅检查 manifest）
-SSH deploy@{host} "docker manifest inspect {registry}/node:18-alpine > /dev/null 2>&1 && echo AVAILABLE || echo UNAVAILABLE"
+SSH deploy@{host} "docker manifest inspect {images.node.image} > /dev/null 2>&1 && echo AVAILABLE || echo UNAVAILABLE"
 ```
 
 - 输出 `AVAILABLE` → 使用容器内构建策略
@@ -69,11 +71,11 @@ AI 生成 Dockerfile 时，根据以下决策树逐层确定配置：
 AI 决策：
     │
     ├─ 1. 基础镜像选什么？
-    │    - Node.js → {registry}/node:18-alpine（默认，体积小）
-    │    - Node.js + 原生模块（sharp/canvas/node-gyp）→ {registry}/node:18-slim（需编译工具）
-    │    - Python → {registry}/python:3.11-slim
-    │    - 静态站点 → {registry}/nginx:alpine
-    │    - 全栈框架（Next.js）→ {registry}/node:18-alpine（多阶段构建）
+    │    - Node.js → {images.node.image}（默认，体积小）
+    │    - Node.js + 原生模块（sharp/canvas/node-gyp）→ {images.node.slim_variant}（需编译工具）
+    │    - Python → {images.python.image}
+    │    - 静态站点 → {images.nginx.image}
+    │    - 全栈框架（Next.js）→ {images.node.image}（多阶段构建）
     │
     ├─ 2. 需要构建步骤吗？
     │    - Next.js / Nuxt → 需要 npm run build
@@ -111,7 +113,7 @@ AI 决策：
          - 需要 Chromium（如 puppeteer）→ 单独处理
 ```
 
-> **镜像仓库**：`{registry}` = `repo-test.thfund.work/thfund/harbor/release/basictech`，所有基础镜像从私有仓库拉取。
+> **镜像仓库**：所有基础镜像从 config 的 `images` 字段读取。如设置了 `registry.prefix`，镜像引用自动加上前缀。
 
 ---
 
@@ -121,19 +123,19 @@ AI 决策：
 
 **适用条件：** 纯 HTML/CSS/JS 文件，无后端逻辑，无构建步骤。
 
-V4.1 关键变更：使用**双路径覆盖**策略，同时覆盖标准路径和非标准路径，确保无论基础镜像使用何种 Nginx 配置路径都能正确加载自定义配置。
+V4.1 关键变更：使用标准路径覆盖（官方 nginx:alpine 使用 /etc/nginx/ 标准路径）。如使用非标准镜像，需同时覆盖 /usr/local/nginx/conf/ 路径。
 
 ```dockerfile
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/nginx:1.15.12_v1.0.0
+FROM {images.nginx.image}
 COPY . /usr/share/nginx/html
-# 双路径覆盖：同时覆盖标准路径和非标准路径（V4.1 新增）
+# 标准路径覆盖（官方 nginx:alpine 使用 /etc/nginx/ 标准路径）
 COPY nginx.conf /etc/nginx/nginx.conf
-COPY nginx.conf /usr/local/nginx/conf/nginx.conf
+# 如使用非标准镜像，需同时覆盖 /usr/local/nginx/conf/nginx.conf 路径
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]
 ```
 
-> **V4.1 变更**：使用双路径覆盖策略，同时将 `nginx.conf` 复制到 `/etc/nginx/nginx.conf` 和 `/usr/local/nginx/conf/nginx.conf`，确保无论基础镜像使用何种配置路径都能正确加载。镜像配置路径对照表见第 5 节。
+> **V4.1 变更**：使用标准路径覆盖，将 `nginx.conf` 复制到 `/etc/nginx/nginx.conf`。如使用非标准镜像，需同时覆盖 `/usr/local/nginx/conf/nginx.conf`。镜像配置路径对照表见第 5 节。
 
 **有构建步骤的静态站点（如 Vite 构建）：**
 
@@ -141,7 +143,7 @@ CMD ["nginx", "-g", "daemon off;"]
 
 ```dockerfile
 # 阶段一：构建
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine AS builder
+FROM {images.node.image} AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
@@ -149,11 +151,11 @@ COPY . .
 RUN npm run build
 
 # 阶段二：托管
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/nginx:1.15.12_v1.0.0
+FROM {images.nginx.image}
 COPY --from=builder /app/dist /usr/share/nginx/html
-# 双路径覆盖（V4.1 新增）
+# 标准路径覆盖（V4.1 新增）
 COPY nginx.conf /etc/nginx/nginx.conf
-COPY nginx.conf /usr/local/nginx/conf/nginx.conf
+# 如使用非标准镜像，需同时覆盖 /usr/local/nginx/conf/nginx.conf 路径
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]
 ```
@@ -173,11 +175,11 @@ npm run build
 Dockerfile 仅需 nginx 镜像（仓库中已有）：
 
 ```dockerfile
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/nginx:1.15.12_v1.0.0
+FROM {images.nginx.image}
 COPY dist/ /usr/share/nginx/html
-# 双路径覆盖（V4.1 新增）
+# 标准路径覆盖（V4.1 新增）
 COPY nginx.conf /etc/nginx/nginx.conf
-COPY nginx.conf /usr/local/nginx/conf/nginx.conf
+# 如使用非标准镜像，需同时覆盖 /usr/local/nginx/conf/nginx.conf 路径
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]
 ```
@@ -193,7 +195,7 @@ CMD ["nginx", "-g", "daemon off;"]
 **适用条件：** Express/Koa/Fastify 后端服务，无构建步骤，JavaScript 项目。
 
 ```dockerfile
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine
+FROM {images.node.image}
 WORKDIR /app
 ENV APP_PREFIX=/app/{app_id}
 COPY package*.json ./
@@ -217,7 +219,7 @@ CMD ["node", "server.js"]
 **适用条件：** FastAPI / Flask 后端服务，requirements.txt 管理依赖。
 
 ```dockerfile
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/python:3.11-slim
+FROM {images.python.image}
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -229,7 +231,7 @@ CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 **生产环境优化（加 workers）：**
 
 ```dockerfile
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/python:3.11-slim
+FROM {images.python.image}
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -248,7 +250,7 @@ CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", 
 
 ```dockerfile
 # 阶段一：构建
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine AS builder
+FROM {images.node.image} AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
@@ -256,7 +258,7 @@ COPY . .
 RUN npm run build
 
 # 阶段二：运行
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine
+FROM {images.node.image}
 WORKDIR /app
 ENV NODE_ENV=production
 ENV APP_PREFIX=/app/{app_id}
@@ -276,14 +278,14 @@ CMD ["node", "server.js"]
 **Next.js 未配置 standalone 的情况：**
 
 ```dockerfile
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine AS builder
+FROM {images.node.image} AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine
+FROM {images.node.image}
 WORKDIR /app
 ENV NODE_ENV=production
 ENV APP_PREFIX=/app/{app_id}
@@ -303,7 +305,7 @@ CMD ["npm", "start"]
 
 ```dockerfile
 # 阶段一：构建前端
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine AS frontend
+FROM {images.node.image} AS frontend
 WORKDIR /frontend
 COPY client/package*.json ./
 RUN npm ci
@@ -311,7 +313,7 @@ COPY client/ .
 RUN npm run build
 
 # 阶段二：构建后端
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine
+FROM {images.node.image}
 WORKDIR /app
 ENV APP_PREFIX=/app/{app_id}
 COPY server/package*.json ./
@@ -337,7 +339,7 @@ CMD ["node", "server.js"]
 **Dockerfile（应用容器）：**
 
 ```dockerfile
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine
+FROM {images.node.image}
 WORKDIR /app
 ENV APP_PREFIX=/app/{app_id}
 COPY package*.json ./
@@ -377,7 +379,7 @@ services:
         max-file: "3"
 
   db:
-    image: repo-test.thfund.work/thfund/harbor/release/basictech/postgres:16-alpine
+    image: {images.postgres.image}
     networks:
       - publish-net
     environment:
@@ -414,7 +416,7 @@ volumes:
 
 ```yaml
   db:
-    image: repo-test.thfund.work/thfund/harbor/release/basictech/mysql:8.0
+    image: {images.mysql.image}
     environment:
       - MYSQL_ROOT_PASSWORD=rootpass
       - MYSQL_DATABASE=appdb
@@ -436,7 +438,7 @@ volumes:
 
 ```yaml
   db:
-    image: repo-test.thfund.work/thfund/harbor/release/basictech/mongo:7
+    image: mongo:7
     environment:
       - MONGO_INITDB_ROOT_USERNAME=appuser
       - MONGO_INITDB_ROOT_PASSWORD=apppass
@@ -461,7 +463,7 @@ volumes:
 
 ```dockerfile
 # 阶段一：编译 TypeScript
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine AS builder
+FROM {images.node.image} AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
@@ -470,7 +472,7 @@ COPY . .
 RUN npm run build
 
 # 阶段二：运行编译后的 JavaScript
-FROM repo-test.thfund.work/thfund/harbor/release/basictech/node:18-alpine
+FROM {images.node.image}
 WORKDIR /app
 ENV APP_PREFIX=/app/{app_id}
 COPY package*.json ./
@@ -564,20 +566,20 @@ README.md
 
 ### 5.1 镜像配置路径对照表
 
-不同 Nginx 基础镜像的配置路径可能不同，生成 Dockerfile 时需适配。V4.1 推荐使用双路径覆盖策略，同时覆盖两个可能的配置位置。
+不同 Nginx 基础镜像的配置路径可能不同，生成 Dockerfile 时需适配。默认使用标准路径覆盖（/etc/nginx/）。如使用非标准镜像，需同时覆盖 /usr/local/nginx/conf/ 路径。
 
 | 镜像 | 版本 | nginx.conf 路径 | conf.d 路径 | 备注 |
 |------|------|----------------|-------------|------|
 | nginx (官方) | alpine | /etc/nginx/nginx.conf | /etc/nginx/conf.d/ | 标准路径 |
 | nginx (官方) | 1.25 | /etc/nginx/nginx.conf | /etc/nginx/conf.d/ | 标准路径 |
-| thfund/basictech/nginx | 1.15.12_v1.0.0 | /usr/local/nginx/conf/nginx.conf | /usr/local/nginx/conf.d/ | 非标准路径 |
+| nginx (非标准镜像) | - | /usr/local/nginx/conf/nginx.conf | /usr/local/nginx/conf.d/ | 如使用非标准镜像，需覆盖此路径 |
 
-**双路径覆盖策略**：在 Dockerfile 中同时 COPY 配置到两个路径，确保无论镜像使用何种配置路径都能正确加载：
+**标准路径覆盖**：在 Dockerfile 中 COPY 配置到标准路径：
 
 ```dockerfile
-# 覆盖两个可能的路径，确保至少一个生效
+# 标准路径覆盖（官方 nginx:alpine 使用 /etc/nginx/ 标准路径）
 COPY nginx.conf /etc/nginx/nginx.conf
-COPY nginx.conf /usr/local/nginx/conf/nginx.conf
+# 如使用非标准镜像，需同时覆盖 /usr/local/nginx/conf/nginx.conf 路径
 ```
 
 ### 5.2 新镜像接入流程
@@ -586,22 +588,22 @@ COPY nginx.conf /usr/local/nginx/conf/nginx.conf
 
 1. **拉取镜像**：
    ```bash
-   docker pull {registry}/nginx:{version}
+   docker pull nginx:{version}
    ```
 
 2. **探测配置路径**：
    ```bash
    # 启动临时容器，通过 nginx -T 确认实际配置文件路径
-   docker run --rm {registry}/nginx:{version} nginx -T 2>&1 | head -1
+   docker run --rm nginx:{version} nginx -T 2>&1 | head -1
    # 输出示例: nginx: the configuration file /usr/local/nginx/conf/nginx.conf syntax is ok
    ```
 
 3. **验证路径**：
    ```bash
    # 确认主配置文件是否存在
-   docker run --rm {registry}/nginx:{version} ls -la /usr/local/nginx/conf/nginx.conf
+   docker run --rm nginx:{version} ls -la /usr/local/nginx/conf/nginx.conf
    # 确认 conf.d 目录是否存在
-   docker run --rm {registry}/nginx:{version} ls -la /usr/local/nginx/conf.d/
+   docker run --rm nginx:{version} ls -la /usr/local/nginx/conf.d/
    ```
 
 4. **记录到对照表**：将探测到的路径添加到 5.1 节的镜像清单表格中
@@ -610,4 +612,4 @@ COPY nginx.conf /usr/local/nginx/conf/nginx.conf
 
 6. **验证部署**：构建镜像并确认 Nginx 正确加载自定义配置
 
-> **最佳实践**：始终使用双路径覆盖策略，避免因镜像配置路径不同而导致配置未加载的问题。
+> **最佳实践**：默认使用标准路径覆盖。如使用非标准镜像，需同时覆盖 /usr/local/nginx/conf/ 路径。
